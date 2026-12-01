@@ -5,8 +5,8 @@
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип, RapidOCR (ONNX-модели) и Tesseract OCR вшиваются в exe через --add-data/--collect-all.
 Переименование отсканированных этикеток: порядок по дате создания, имена KKS_обозначение,
-сверка скана цепочкой: текстовый слой -> RapidOCR по фрагментам (300 dpi) -> RapidOCR по
-странице -> Tesseract (eng, psm 6/3) по фрагментам -> Tesseract по странице;
+сверка скана цепочкой: текстовый слой -> RapidOCR по фрагментам (KKS и таблица, 220 dpi) ->
+RapidOCR по странице (160 dpi) -> Tesseract eng по фрагментам -> Tesseract eng по странице;
 поворот 90/270° определяется по пропорциям страницы и кэшируется на пакет; потоки OCR.
 Сборка: см. .github/workflows/build.yml
 """
@@ -43,8 +43,8 @@ COL_NAME, COL_QTY, COL_KKS, COL_UNIT, COL_POS = 4, 6, 7, 9, 2
 NB = "\u00a0"
 DASH = "\u2013"  # прочерк для пустых строк ПСИ
 SCAN_EXT = (".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff")
-OCR_DPI_FULL = 200
-OCR_DPI_ROI = 300
+OCR_DPI_FULL = 160
+OCR_DPI_ROI = 220
 
 # =============================================================================
 #  СПРАВОЧНИК ИЗ 4.pdf
@@ -531,8 +531,7 @@ def psi_unit(lang, rec):
 
 
 # =============================================================================
-#  ЧТЕНИЕ СКАНОВ: ТЕКСТОВЫЙ СЛОЙ -> RAPIDOCR (ROI) -> RAPIDOCR (СТРАНИЦА)
-#                 -> TESSERACT eng (ROI) -> TESSERACT eng (СТРАНИЦА)
+#  ЧТЕНИЕ СКАНОВ: ТЕКСТОВЫЙ СЛОЙ -> RAPIDOCR (ROI / СТРАНИЦА) -> TESSERACT (ROI / СТРАНИЦА)
 # =============================================================================
 FLIP = {
     "0": "0", "1": "1", "2": "2", "3": "E", "4": "4", "5": "S", "6": "9", "7": "L", "8": "3", "9": "5",
@@ -540,10 +539,12 @@ FLIP = {
     "K": "K", "L": "J", "M": "W", "N": "N", "O": "O", "P": "D", "Q": "B", "R": "R", "S": "S", "T": "T",
     "U": "U", "V": "A", "W": "M", "X": "X", "Y": "Y", "Z": "Z",
 }
+_FOLD = str.maketrans("OILZS", "01125")  # типовые замены OCR: O->0, I/L->1, Z->2, S->5
 
-# области этикетки с проверяемыми полями (доли ширины/высоты правильно повёрнутой страницы)
-ROI_KKS = (0.04, 0.14, 0.52, 0.34)   # строка "Код KKS: / KKS Code:"
-ROI_TAB = (0.03, 0.40, 0.50, 0.72)   # таблица 1: обозначение и количество
+# области этикетки с проверяемыми полями (доли ширины/высоты правильно повёрнутой страницы):
+# строка "Код KKS / KKS Code" и блок "Таблица 1" с обозначением (низ левой колонки)
+ROI_KKS = (0.04, 0.12, 0.52, 0.38)
+ROI_TAB = (0.03, 0.60, 0.52, 0.96)
 
 _TESS_PATH = None
 _RAPID_OK = None
@@ -552,6 +553,10 @@ _OCR_LOCAL = threading.local()
 
 def _alnum(s):
     return re.sub(r"[^A-Z0-9]", "", (s or "").upper().translate(_CYR2LAT))
+
+
+def _fold(s):
+    return s.translate(_FOLD)
 
 
 def app_dir():
@@ -658,7 +663,7 @@ def _render_png(path, rot, dpi, clip_frac=None):
 
 
 def _tess(png, psm="6"):
-    """Тюнингованный Tesseract: только eng (поля — латиница/цифры), режим блока/страницы, dpi."""
+    """Тюнингованный Tesseract: только eng (поля — латиница/цифры), режим блока, подсказка dpi."""
     tp = _tesseract_path()
     r = subprocess.run([tp, png, "stdout", "-l", "eng", "--psm", psm, "--dpi", "300"],
                        capture_output=True, text=True, timeout=120)
@@ -682,11 +687,12 @@ def _readable(t):
 
 def _match(text, rec, method):
     tk = _alnum(text)
-    variants = [tk, tk[::-1], "".join(FLIP.get(ch, ch) for ch in tk[::-1])]
+    base = [tk, tk[::-1], "".join(FLIP.get(ch, ch) for ch in tk[::-1])]
     kks = _alnum(rec["kks"])
     tail = _alnum(rec["tail"])
-    ok_k = bool(kks) and any(kks in v for v in variants)
-    ok_t = bool(tail) and any(tail in v for v in variants)
+    fk, ft = _fold(kks), _fold(tail)
+    ok_k = bool(kks) and (any(kks in v for v in base) or any(fk in _fold(v) for v in base))
+    ok_t = bool(tail) and (any(tail in v for v in base) or any(ft in _fold(v) for v in base))
     why = f"{method}: KKS={'найден' if ok_k else 'НЕ найден'}, " \
           f"обозначение={'найдено' if ok_t else 'НЕ найдено'}"
     return (ok_k and ok_t), why
@@ -732,8 +738,9 @@ def verify_scan(path, rec, state=None, lock=None):
         if ok:
             return True, why
     order = _rot_candidates(path, state)
+    final = None
 
-    # 1) RapidOCR по двум фрагментам (300 dpi) — основной быстрый путь
+    # 1) RapidOCR по двум фрагментам; при ненахождении обозначения — контроль по всей странице
     if _rapidocr_available():
         for rot in order:
             parts = []
@@ -745,17 +752,34 @@ def verify_scan(path, rec, state=None, lock=None):
             t = "\n".join(parts)
             if _readable(t):
                 _set_rot(state, lock, rot)
-                return _match(t, rec, f"RapidOCR фрагментов (поворот {rot}°)")
-        for rot in order:
-            try:
-                t = _ocr_rapid(_render_arr(path, rot, OCR_DPI_FULL)) or ""
-            except Exception:
-                continue
-            if _readable(t):
-                _set_rot(state, lock, rot)
-                return _match(t, rec, f"RapidOCR страницы (поворот {rot}°)")
+                ok, why = _match(t, rec, f"RapidOCR фрагментов (поворот {rot}°)")
+                if ok:
+                    return True, why
+                final = (False, why)
+                try:
+                    t2 = _ocr_rapid(_render_arr(path, rot, OCR_DPI_FULL)) or ""
+                except Exception:
+                    t2 = ""
+                if _readable(t2):
+                    return _match(t2, rec, f"RapidOCR страницы (поворот {rot}°)")
+                break
+        if final is None:
+            for rot in order:
+                try:
+                    t2 = _ocr_rapid(_render_arr(path, rot, OCR_DPI_FULL)) or ""
+                except Exception:
+                    continue
+                if _readable(t2):
+                    _set_rot(state, lock, rot)
+                    ok2, why2 = _match(t2, rec, f"RapidOCR страницы (поворот {rot}°)")
+                    if ok2:
+                        return True, why2
+                    final = (False, why2)
+                    break
+    if final is not None:
+        return final
 
-    # 2) Tesseract (eng, psm 6/3) в резерве
+    # 2) Tesseract (eng, psm 6/3) в резерве, только если RapidOCR не дал читаемого текста
     if _tesseract_path():
         for rot in order:
             parts, ok_render = [], True
@@ -777,25 +801,49 @@ def verify_scan(path, rec, state=None, lock=None):
             t = "\n".join(parts)
             if _readable(t):
                 _set_rot(state, lock, rot)
-                return _match(t, rec, f"Tesseract фрагментов (поворот {rot}°)")
-        for rot in order:
-            png = None
-            try:
-                png = _render_png(path, rot, OCR_DPI_FULL)
-                t = _tess(png, "3")
-            except Exception:
-                continue
-            finally:
-                if png:
-                    try:
-                        os.remove(png)
-                    except Exception:
-                        pass
-            if _readable(t):
-                _set_rot(state, lock, rot)
-                return _match(t, rec, f"Tesseract страницы (поворот {rot}°)")
-
-    return True, "текст не извлечён (нет слоя, OCR недоступен), сверка пропущена"
+                ok, why = _match(t, rec, f"Tesseract фрагментов (поворот {rot}°)")
+                if ok:
+                    return True, why
+                final = (False, why)
+                png = None
+                try:
+                    png = _render_png(path, rot, OCR_DPI_FULL)
+                    t2 = _tess(png, "3")
+                except Exception:
+                    t2 = ""
+                finally:
+                    if png:
+                        try:
+                            os.remove(png)
+                        except Exception:
+                            pass
+                if _readable(t2):
+                    return _match(t2, rec, f"Tesseract страницы (поворот {rot}°)")
+                break
+        if final is None:
+            for rot in order:
+                png = None
+                try:
+                    png = _render_png(path, rot, OCR_DPI_FULL)
+                    t2 = _tess(png, "3")
+                except Exception:
+                    continue
+                finally:
+                    if png:
+                        try:
+                            os.remove(png)
+                        except Exception:
+                            pass
+                if _readable(t2):
+                    _set_rot(state, lock, rot)
+                    ok2, why2 = _match(t2, rec, f"Tesseract страницы (поворот {rot}°)")
+                    if ok2:
+                        return True, why2
+                    final = (False, why2)
+                    break
+    if final is not None:
+        return final
+    return True, "текст не извлечён (скан не читается), сверка пропущена"
 
 
 # =============================================================================
@@ -1543,9 +1591,9 @@ class App(tk.Tk):
         self.say(f"\nПереименование сканов: файлов {len(files)}, строк {len(ordered)}, "
                  f"сверка {'вкл' if verify else 'выкл'}, потоков OCR: {workers}…")
         if verify:
-            self.say("Цепочка сверки: текстовый слой -> RapidOCR по фрагментам (300 dpi) -> "
-                     "RapidOCR по странице -> Tesseract eng по фрагментам -> Tesseract eng "
-                     "по странице. Поворот 90/270° определяется по пропорциям и кэшируется.")
+            self.say("Цепочка сверки: текстовый слой -> RapidOCR по фрагментам (KKS и таблица, "
+                     "220 dpi) -> контроль по странице (160 dpi) -> Tesseract eng. Поворот 90/270° "
+                     "по пропорциям страницы, кэш на пакет.")
 
         def work():
             renamed = flagged = 0
