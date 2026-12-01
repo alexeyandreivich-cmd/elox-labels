@@ -3,18 +3,25 @@
 Генератор этикеток (Data Sheet) и протоколов ПСИ систем соединительных АО "ЭЛОКС-ПРОМ".
 Справочник типов и кодов — из файла 4.pdf. Макеты: этикетка (альбомный, 2 колонки),
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
-Логотип вшивается в exe через --add-data "logo.png;.".
-Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
+Логотип, RapidOCR (ONNX-модели) и Tesseract OCR вшиваются в exe через --add-data/--collect-all.
+Переименование отсканированных этикеток: порядок по дате создания, имена KKS_обозначение,
+сверка скана цепочкой: текстовый слой -> RapidOCR по фрагментам (300 dpi) -> RapidOCR по
+странице -> Tesseract (eng, psm 6/3) по фрагментам -> Tesseract по странице;
+поворот 90/270° определяется по пропорциям страницы и кэшируется на пакет; потоки OCR.
+Сборка: см. .github/workflows/build.yml
 """
 
 import os
 import re
 import sys
 import json
+import shutil
+import tempfile
 import threading
 import traceback
 import datetime
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -35,6 +42,9 @@ START_ROW_DEFAULT = 3
 COL_NAME, COL_QTY, COL_KKS, COL_UNIT, COL_POS = 4, 6, 7, 9, 2
 NB = "\u00a0"
 DASH = "\u2013"  # прочерк для пустых строк ПСИ
+SCAN_EXT = (".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff")
+OCR_DPI_FULL = 200
+OCR_DPI_ROI = 300
 
 # =============================================================================
 #  СПРАВОЧНИК ИЗ 4.pdf
@@ -521,10 +531,27 @@ def psi_unit(lang, rec):
 
 
 # =============================================================================
-#  ШРИФТЫ
+#  ЧТЕНИЕ СКАНОВ: ТЕКСТОВЫЙ СЛОЙ -> RAPIDOCR (ROI) -> RAPIDOCR (СТРАНИЦА)
+#                 -> TESSERACT eng (ROI) -> TESSERACT eng (СТРАНИЦА)
 # =============================================================================
-FONT, FONT_B, FONT_I, FONT_BI = "Helvetica", "Helvetica-Bold", "Helvetica", "Helvetica-Bold"
-PF, PF_B, PF_I, PF_BI = "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"
+FLIP = {
+    "0": "0", "1": "1", "2": "2", "3": "E", "4": "4", "5": "S", "6": "9", "7": "L", "8": "3", "9": "5",
+    "A": "V", "B": "Q", "C": "C", "D": "D", "E": "3", "F": "F", "G": "6", "H": "H", "I": "I", "J": "L",
+    "K": "K", "L": "J", "M": "W", "N": "N", "O": "O", "P": "D", "Q": "B", "R": "R", "S": "S", "T": "T",
+    "U": "U", "V": "A", "W": "M", "X": "X", "Y": "Y", "Z": "Z",
+}
+
+# области этикетки с проверяемыми полями (доли ширины/высоты правильно повёрнутой страницы)
+ROI_KKS = (0.04, 0.14, 0.52, 0.34)   # строка "Код KKS: / KKS Code:"
+ROI_TAB = (0.03, 0.40, 0.50, 0.72)   # таблица 1: обозначение и количество
+
+_TESS_PATH = None
+_RAPID_OK = None
+_OCR_LOCAL = threading.local()
+
+
+def _alnum(s):
+    return re.sub(r"[^A-Z0-9]", "", (s or "").upper().translate(_CYR2LAT))
 
 
 def app_dir():
@@ -536,6 +563,246 @@ def app_dir():
 def resource(name):
     base = getattr(sys, "_MEIPASS", app_dir())
     return os.path.join(base, name)
+
+
+def _tesseract_path():
+    global _TESS_PATH
+    if _TESS_PATH:
+        return _TESS_PATH
+    cand = [resource(os.path.join("tesseract", "tesseract.exe")),
+            os.path.join(app_dir(), "tesseract", "tesseract.exe"),
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe"]
+    for p in cand:
+        if os.path.isfile(p):
+            _TESS_PATH = p
+            return p
+    w = shutil.which("tesseract")
+    if w:
+        _TESS_PATH = w
+    return _TESS_PATH
+
+
+def _rapidocr_available():
+    global _RAPID_OK
+    if _RAPID_OK is None:
+        try:
+            import rapidocr_onnxruntime  # noqa: F401
+            _RAPID_OK = True
+        except Exception:
+            _RAPID_OK = False
+    return _RAPID_OK
+
+
+def _rapid_engine():
+    """Свой экземпляр движка на поток (модели грузятся один раз на поток)."""
+    eng = getattr(_OCR_LOCAL, "eng", None)
+    if eng is None:
+        from rapidocr_onnxruntime import RapidOCR
+        eng = RapidOCR()
+        _OCR_LOCAL.eng = eng
+    return eng
+
+
+def _ocr_rapid(arr):
+    try:
+        res, _ = _rapid_engine()(arr)
+    except Exception:
+        return None
+    if not res:
+        return ""
+    return "\n".join(str(item[1]) for item in res)
+
+
+def _render_arr(path, rot, dpi, clip_frac=None):
+    """Страница скана как numpy-массив (H,W,3) с доворотом rot и вырезкой области."""
+    import fitz
+    import numpy as np
+    doc = fitz.open(path)
+    page = doc[0]
+    if rot:
+        page.set_rotation((page.rotation + rot) % 360)
+    rect = page.rect
+    clip = None
+    if clip_frac:
+        x0, y0, x1, y1 = clip_frac
+        clip = fitz.Rect(rect.x0 + x0 * rect.width, rect.y0 + y0 * rect.height,
+                         rect.x0 + x1 * rect.width, rect.y0 + y1 * rect.height)
+    pix = page.get_pixmap(dpi=dpi, clip=clip)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.n == 4:
+        arr = arr[:, :, :3]
+    elif pix.n == 1:
+        arr = np.dstack([arr] * 3)
+    doc.close()
+    return arr
+
+
+def _render_png(path, rot, dpi, clip_frac=None):
+    import fitz
+    doc = fitz.open(path)
+    page = doc[0]
+    if rot:
+        page.set_rotation((page.rotation + rot) % 360)
+    rect = page.rect
+    clip = None
+    if clip_frac:
+        x0, y0, x1, y1 = clip_frac
+        clip = fitz.Rect(rect.x0 + x0 * rect.width, rect.y0 + y0 * rect.height,
+                         rect.x0 + x1 * rect.width, rect.y0 + y1 * rect.height)
+    pix = page.get_pixmap(dpi=dpi, clip=clip)
+    fd, png = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    pix.save(png)
+    doc.close()
+    return png
+
+
+def _tess(png, psm="6"):
+    """Тюнингованный Tesseract: только eng (поля — латиница/цифры), режим блока/страницы, dpi."""
+    tp = _tesseract_path()
+    r = subprocess.run([tp, png, "stdout", "-l", "eng", "--psm", psm, "--dpi", "300"],
+                       capture_output=True, text=True, timeout=120)
+    return r.stdout or ""
+
+
+def _text_layer(path):
+    try:
+        import fitz
+        doc = fitz.open(path)
+        txt = "\n".join(pg.get_text() for pg in doc)
+        doc.close()
+        return txt if len(_alnum(txt)) > 8 else None
+    except Exception:
+        return None
+
+
+def _readable(t):
+    return len(_alnum(t)) >= 15
+
+
+def _match(text, rec, method):
+    tk = _alnum(text)
+    variants = [tk, tk[::-1], "".join(FLIP.get(ch, ch) for ch in tk[::-1])]
+    kks = _alnum(rec["kks"])
+    tail = _alnum(rec["tail"])
+    ok_k = bool(kks) and any(kks in v for v in variants)
+    ok_t = bool(tail) and any(tail in v for v in variants)
+    why = f"{method}: KKS={'найден' if ok_k else 'НЕ найден'}, " \
+          f"обозначение={'найдено' if ok_t else 'НЕ найдено'}"
+    return (ok_k and ok_t), why
+
+
+def _rot_candidates(path, state):
+    """Портретный скан альбомной этикетки => 90/270; удачный поворот кэшируется на пакет."""
+    try:
+        import fitz
+        doc = fitz.open(path)
+        r = doc[0].rect
+        doc.close()
+        base = [90, 270] if r.height > r.width else [0, 180]
+    except Exception:
+        base = [0, 90, 180, 270]
+    cached = (state or {}).get("rot")
+    order = []
+    if cached in base:
+        order.append(cached)
+    for r in base + [0, 180, 90, 270]:
+        if r not in order:
+            order.append(r)
+    return order
+
+
+def _set_rot(state, lock, rot):
+    if state is None:
+        return
+    if lock is not None:
+        with lock:
+            state["rot"] = rot
+    else:
+        state["rot"] = rot
+
+
+def verify_scan(path, rec, state=None, lock=None):
+    """Сверка KKS и обозначения в скане со строкой .xls. Возвращает (совпало, пояснение)."""
+    if os.path.splitext(path)[1].lower() != ".pdf":
+        return True, "не PDF, сверка пропущена"
+    txt = _text_layer(path)
+    if txt:
+        ok, why = _match(txt, rec, "текстовый слой")
+        if ok:
+            return True, why
+    order = _rot_candidates(path, state)
+
+    # 1) RapidOCR по двум фрагментам (300 dpi) — основной быстрый путь
+    if _rapidocr_available():
+        for rot in order:
+            parts = []
+            try:
+                for frac in (ROI_KKS, ROI_TAB):
+                    parts.append(_ocr_rapid(_render_arr(path, rot, OCR_DPI_ROI, frac)) or "")
+            except Exception:
+                continue
+            t = "\n".join(parts)
+            if _readable(t):
+                _set_rot(state, lock, rot)
+                return _match(t, rec, f"RapidOCR фрагментов (поворот {rot}°)")
+        for rot in order:
+            try:
+                t = _ocr_rapid(_render_arr(path, rot, OCR_DPI_FULL)) or ""
+            except Exception:
+                continue
+            if _readable(t):
+                _set_rot(state, lock, rot)
+                return _match(t, rec, f"RapidOCR страницы (поворот {rot}°)")
+
+    # 2) Tesseract (eng, psm 6/3) в резерве
+    if _tesseract_path():
+        for rot in order:
+            parts, ok_render = [], True
+            for frac in (ROI_KKS, ROI_TAB):
+                png = None
+                try:
+                    png = _render_png(path, rot, OCR_DPI_ROI, frac)
+                    parts.append(_tess(png, "6"))
+                except Exception:
+                    ok_render = False
+                finally:
+                    if png:
+                        try:
+                            os.remove(png)
+                        except Exception:
+                            pass
+            if not ok_render:
+                continue
+            t = "\n".join(parts)
+            if _readable(t):
+                _set_rot(state, lock, rot)
+                return _match(t, rec, f"Tesseract фрагментов (поворот {rot}°)")
+        for rot in order:
+            png = None
+            try:
+                png = _render_png(path, rot, OCR_DPI_FULL)
+                t = _tess(png, "3")
+            except Exception:
+                continue
+            finally:
+                if png:
+                    try:
+                        os.remove(png)
+                    except Exception:
+                        pass
+            if _readable(t):
+                _set_rot(state, lock, rot)
+                return _match(t, rec, f"Tesseract страницы (поворот {rot}°)")
+
+    return True, "текст не извлечён (нет слоя, OCR недоступен), сверка пропущена"
+
+
+# =============================================================================
+#  ШРИФТЫ
+# =============================================================================
+FONT, FONT_B, FONT_I, FONT_BI = "Helvetica", "Helvetica-Bold", "Helvetica", "Helvetica-Bold"
+PF, PF_B, PF_I, PF_BI = "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"
 
 
 def register_fonts():
@@ -905,7 +1172,6 @@ def _wrap_h(text, w, size, bold=False, ital=False, align=TA_LEFT):
 
 
 def _ps(c, text, x, y_top, w, size=9.0, bold=False, ital=False, align=TA_LEFT):
-    """Рисует абзац, верхняя граница = y_top; возвращает высоту."""
     p = Paragraph(text, _pstyle(size, bold, ital, align))
     _, h = p.wrap(w, 10000)
     p.drawOn(c, x, y_top - h)
@@ -913,7 +1179,6 @@ def _ps(c, text, x, y_top, w, size=9.0, bold=False, ital=False, align=TA_LEFT):
 
 
 def _psc(c, text, x, y_top, row_h, w, size=9.0, bold=False, ital=False, align=TA_LEFT):
-    """Абзац, вертикально центрированный в строке высотой row_h."""
     h = _wrap_h(text, w, size, bold, ital, align)
     top = y_top - (row_h - h) / 2.0
     _ps(c, text, x, top, w, size, bold, ital, align)
@@ -927,14 +1192,12 @@ def render_psi(c, recs, page_no, report_no, lang):
     y = LPAGE_H - 12 * mm
     top = y
 
-    # --- шапка: номер протокола (ПСИ- / PSI-) и подзаголовок ---
     h = _ps(c, f'<b>{esc(T["report_pre"])}<i>{esc(T["report_num_pre"])}{report_no:03d}</i></b>',
             X0, y - 5 * mm, W, size=10.5, align=TA_CENTER)
     y -= 5 * mm + h + 1.5 * mm
     h = _ps(c, f'<b>{esc(T["subtitle"])}</b>', X0, y, W, size=9.5, align=TA_CENTER)
     y -= h + 2.5 * mm
 
-    # --- верхняя таблица (колонка наименований расширена под длинные слова) ---
     cols = [34 * mm, 40 * mm, 35 * mm, 35 * mm, 12 * mm, 24 * mm]
     heads = [T["h_des"], T["h_batch"], T["h_qty"], T["h_unit"]]
     head_h = max(_wrap_h(f'<b>{esc(t)}</b>', cols[j + 2] - 3 * mm, 8.5, align=TA_CENTER)
@@ -973,7 +1236,6 @@ def render_psi(c, recs, page_no, report_no, lang):
                  size=8.5, align=TA_CENTER)
     y = y0t - tbl_h
 
-    # --- РЕЗУЛЬТАТЫ ИСПЫТАНИЙ ---
     c.rect(X0, y - 6 * mm, W, 6 * mm)
     _psc(c, f'<b>{esc(T["results"])}</b>', X0, y, 6 * mm, W, size=9.5, align=TA_CENTER)
     y -= 6 * mm
@@ -1017,12 +1279,10 @@ def render_psi(c, recs, page_no, report_no, lang):
              size=8.5, align=TA_CENTER)
         y -= trow_h
 
-    # --- условные обозначения ---
     c.rect(X0, y - 7 * mm, W, 7 * mm)
     _psc(c, T["signs"], X0 + 2 * mm, y, 7 * mm, W - 4 * mm, size=8.5)
     y -= 7 * mm
 
-    # --- окончательное соответствие ---
     ult_h = 38 * mm
     c.rect(X0, y - ult_h, W, ult_h)
     _ps(c, f'<b>{esc(T["ultimate"])}</b>', X0, y - 7 * mm, W, size=10, align=TA_CENTER)
@@ -1037,7 +1297,6 @@ def render_psi(c, recs, page_no, report_no, lang):
     _ps(c, esc(T["ultimate_txt"]), X0, y - ult_h + 9 * mm, W, size=10.5, align=TA_CENTER)
     y -= ult_h
 
-    # --- подписи ---
     sig_h = 30 * mm
     c.rect(X0, y - sig_h, W, sig_h)
     mid = X0 + W / 2.0
@@ -1057,7 +1316,6 @@ def render_psi(c, recs, page_no, report_no, lang):
         c.drawString(col_x, y - 23 * mm - 9 * 0.35, ":")
     y -= sig_h
 
-    # --- внешняя рамка ---
     c.setLineWidth(1.2)
     c.rect(X0, y, W, top - y)
     c.setLineWidth(0.8)
@@ -1098,9 +1356,10 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("940x760")
-        self.minsize(900, 720)
+        self.geometry("940x820")
+        self.minsize(900, 780)
         self.records, self.xls_path = [], None
+        self.scan_folder = None
         self.vars = {}
         self._build()
         self._load_settings()
@@ -1154,7 +1413,6 @@ class App(tk.Tk):
         self.psi_start = tk.StringVar(value="013")
         ttk.Entry(f_opt2, textvariable=self.psi_start, width=8).pack(side="left", padx=6)
 
-        # четыре кнопки одной сеткой 2x2: одинаковый размер и одинаковые зазоры
         f_btn = ttk.Frame(self)
         f_btn.pack(fill="x", padx=10, pady=6)
         f_btn.columnconfigure(0, weight=1, uniform="btn")
@@ -1167,6 +1425,23 @@ class App(tk.Tk):
         self.btn_en.grid(row=0, column=1, sticky="ew", padx=(5, 0), pady=(0, 5), ipady=8)
         self.btn_psi_ru.grid(row=1, column=0, sticky="ew", padx=(0, 5), pady=(5, 0), ipady=8)
         self.btn_psi_en.grid(row=1, column=1, sticky="ew", padx=(5, 0), pady=(5, 0), ipady=8)
+
+        f_scan = ttk.LabelFrame(self, text="3. Переименование отсканированных этикеток")
+        f_scan.pack(fill="x", padx=10, pady=4)
+        r1 = ttk.Frame(f_scan)
+        r1.pack(fill="x", **pad)
+        self.btn_scan_folder = ttk.Button(r1, text="Выбрать папку с этикетками",
+                                          command=self.choose_scan_folder)
+        self.btn_scan_folder.pack(side="left")
+        self.lbl_scans = ttk.Label(r1, text="папка не выбрана", foreground="#666")
+        self.lbl_scans.pack(side="left", padx=8)
+        r2 = ttk.Frame(f_scan)
+        r2.pack(fill="x", **pad)
+        self.verify_scans = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r2, text="Сверить после переименования",
+                        variable=self.verify_scans).pack(side="left")
+        self.btn_rename = ttk.Button(r2, text="Переименовать", command=self.rename_scans)
+        self.btn_rename.pack(side="left", padx=(24, 0))
 
         self.pb = ttk.Progressbar(self, mode="determinate")
         self.pb.pack(fill="x", padx=10, pady=(4, 2))
@@ -1225,6 +1500,121 @@ class App(tk.Tk):
         m["psi_start"] = int(digits)
         return m
 
+    # ---------------- переименование сканов ----------------
+    def choose_scan_folder(self):
+        folder = filedialog.askdirectory(title="Папка с отсканированными этикетками")
+        if not folder:
+            return
+        self.scan_folder = folder
+        self.lbl_scans.config(text=folder, foreground="#000")
+
+    def rename_scans(self):
+        if not self.records:
+            messagebox.showwarning("Нет данных", "Сначала загрузите .xls файл.")
+            return
+        if not self.scan_folder or not os.path.isdir(self.scan_folder):
+            messagebox.showwarning("Нет папки", "Выберите папку с отсканированными этикетками.")
+            return
+        try:
+            man = self.manual()
+        except ValueError as e:
+            messagebox.showwarning("Проверьте поля", str(e))
+            return
+        ordered = order_records(self.records, man["sort_by_code"])
+        folder = self.scan_folder
+        files = [f for f in os.listdir(folder)
+                 if os.path.isfile(os.path.join(folder, f))
+                 and os.path.splitext(f)[1].lower() in SCAN_EXT]
+        files.sort(key=lambda f: (os.path.getctime(os.path.join(folder, f)), f))
+        if not files:
+            messagebox.showwarning("Пусто", "В выбранной папке нет файлов сканов.")
+            return
+        if len(files) != len(ordered):
+            if not messagebox.askyesno(
+                    "Количество не совпадает",
+                    f"Файлов сканов: {len(files)}.\nСтрок в .xls: {len(ordered)}.\n"
+                    f"Будет переименовано пар: {min(len(files), len(ordered))}.\nПродолжить?"):
+                return
+        verify = bool(self.verify_scans.get())
+        self.btn_rename.state(["disabled"])
+        self.btn_scan_folder.state(["disabled"])
+        self.pb.configure(value=0, maximum=len(files))
+        workers = max(1, min(4, os.cpu_count() or 2))
+        self.say(f"\nПереименование сканов: файлов {len(files)}, строк {len(ordered)}, "
+                 f"сверка {'вкл' if verify else 'выкл'}, потоков OCR: {workers}…")
+        if verify:
+            self.say("Цепочка сверки: текстовый слой -> RapidOCR по фрагментам (300 dpi) -> "
+                     "RapidOCR по странице -> Tesseract eng по фрагментам -> Tesseract eng "
+                     "по странице. Поворот 90/270° определяется по пропорциям и кэшируется.")
+
+        def work():
+            renamed = flagged = 0
+            state = {"rot": None}
+            lock = threading.Lock()
+            pairs = [(i, f) for i, f in enumerate(files) if i < len(ordered)]
+            extra = files[len(ordered):]
+            for f in extra:
+                self.after(0, lambda n=f: self.say(f"⚠ лишний скан, оставлен без имени: {n}"))
+
+            def task(item):
+                i, fname = item
+                src = os.path.join(folder, fname)
+                rec = ordered[i]
+                base = re.sub(r'[\\/:*?"<>|]', "_", f"{rec['kks']}_{rec['tail']}").strip()
+                note = ""
+                fl = 0
+                if verify:
+                    ok, why = verify_scan(src, rec, state, lock)
+                    if not ok:
+                        base += "_ПРОВЕРИТЬ"
+                        note = f"  ⚠ несовпадение: {why}"
+                        fl = 1
+                    elif "пропущена" in why:
+                        note = f"  ({why})"
+                ext = os.path.splitext(fname)[1]
+                dst_name = base + ext
+                k = 2
+                dst = os.path.join(folder, dst_name)
+                while os.path.exists(dst) and os.path.normcase(dst) != os.path.normcase(src):
+                    dst_name = f"{base} ({k}){ext}"
+                    dst = os.path.join(folder, dst_name)
+                    k += 1
+                rn = 0
+                if os.path.normcase(dst) != os.path.normcase(src):
+                    os.rename(src, dst)
+                    rn = 1
+                return f"{fname}  →  {dst_name}{note}", fl, rn
+
+            try:
+                done_n = 0
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futs = [ex.submit(task, it) for it in pairs]
+                    for fut in as_completed(futs):
+                        msg, fl, rn = fut.result()
+                        renamed += rn
+                        flagged += fl
+                        done_n += 1
+                        self.after(0, lambda m=msg: self.say(m))
+                        self.after(0, lambda v=done_n + len(extra): self.pb.configure(value=v))
+                self.after(0, lambda: self._rename_done(renamed, flagged, len(extra),
+                                                        len(files), len(ordered)))
+            except Exception as e:
+                tb = traceback.format_exc()
+                self.after(0, lambda: self._fail(str(e), tb))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _rename_done(self, renamed, flagged, extra, nfiles, nrecs):
+        self.btn_rename.state(["!disabled"])
+        self.btn_scan_folder.state(["!disabled"])
+        self.pb.configure(value=self.pb["maximum"])
+        self.say(f"Готово: переименовано {renamed} из {nfiles}; помечено «_ПРОВЕРИТЬ»: {flagged}; "
+                 f"лишних файлов: {extra}; строк в .xls: {nrecs}.")
+        messagebox.showinfo("Переименование завершено",
+                            f"Переименовано: {renamed}\nПомечено «_ПРОВЕРИТЬ»: {flagged}\n"
+                            f"Лишних файлов (не тронуты): {extra}")
+
+    # ---------------- генерация ----------------
     def generate(self, lang, kind):
         if not self.records:
             messagebox.showwarning("Нет данных", "Сначала загрузите .xls файл.")
@@ -1316,8 +1706,12 @@ class App(tk.Tk):
                 subprocess.Popen(["explorer", os.path.dirname(first)])
 
     def _fail(self, msg, tb):
-        for b in (self.btn_ru, self.btn_en, self.btn_psi_ru, self.btn_psi_en):
-            b.state(["!disabled"])
+        for b in (self.btn_ru, self.btn_en, self.btn_psi_ru, self.btn_psi_en,
+                  self.btn_rename, self.btn_scan_folder):
+            try:
+                b.state(["!disabled"])
+            except Exception:
+                pass
         self.say("ОШИБКА: " + tb)
         messagebox.showerror("Ошибка", msg)
 
@@ -1337,6 +1731,7 @@ class App(tk.Tk):
         data["show_doc"] = self.show_doc.get()
         data["sort_by_code"] = self.sort_by_code.get()
         data["psi_start"] = self.psi_start.get()
+        data["verify_scans"] = self.verify_scans.get()
         try:
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1355,6 +1750,7 @@ class App(tk.Tk):
             self.show_doc.set(bool(data.get("show_doc", True)))
             self.sort_by_code.set(bool(data.get("sort_by_code", True)))
             self.psi_start.set(str(data.get("psi_start", "013")))
+            self.verify_scans.set(bool(data.get("verify_scans", True)))
         except Exception:
             pass
 
