@@ -15,16 +15,25 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install reportlab xlrd openpyxl pyinstaller
+        run: pip install reportlab xlrd openpyxl pyinstaller PyMuPDF rapidocr_onnxruntime
+
+      - name: Install Tesseract OCR
+        shell: pwsh
+        run: |
+          choco install tesseract --yes --no-progress
+          $td = "C:\Program Files\Tesseract-OCR\tessdata"
+          Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata" -OutFile "$td\rus.traineddata"
+          Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/osd.traineddata" -OutFile "$td\osd.traineddata"
 
       - name: Build exe
         shell: pwsh
         run: |
-          if (Test-Path logo.png) {
-            pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
-          } else {
-            pyinstaller --onefile --noconsole --name EloxLabels elox_labels.py
-          }
+          $pyi = @("--onefile","--noconsole","--name","EloxLabels",
+                   "--collect-all","rapidocr_onnxruntime",
+                   "--collect-all","onnxruntime",
+                   "--add-data","C:\Program Files\Tesseract-OCR;tesseract")
+          if (Test-Path logo.png) { $pyi += @("--add-data","logo.png;.") }
+          pyinstaller @pyi elox_labels.py
 
       - name: Upload exe
         uses: actions/upload-artifact@v4
