@@ -4,13 +4,16 @@
 Справочник типов и кодов — из файла 4.pdf. Макеты: этикетка (альбомный, 2 колонки),
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип вшивается в exe через --add-data "logo.png;.".
-Дополнительно: переименование отсканированных этикеток по порядку формирования.
+Переименование отсканированных этикеток + сверка содержимого скана (вариант А:
+корреляция с эталоном, без OCR; OCR PP-OCRv6 через rapidocr v3 — только резерв
+для "серой зоны" оценок).
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
 
 import os
 import re
 import sys
+import io
 import json
 import threading
 import traceback
@@ -35,8 +38,21 @@ APP_TITLE = "ЭЛОКС-ПРОМ — генератор этикеток / Data 
 START_ROW_DEFAULT = 3
 COL_NAME, COL_QTY, COL_KKS, COL_UNIT, COL_POS = 4, 6, 7, 9, 2
 NB = "\u00a0"
-DASH = "\u2013"  # прочерк для пустых строк ПСИ
+DASH = "\u2013"
 SCAN_SKIP = {"desktop.ini", "thumbs.db", ".ds_store"}
+FLAG = "_ПРОВЕРИТЬ"
+
+# --- параметры сверки сканов (вариант А) ---
+VERIFY_CACHE = "verify_cache"
+V_T_ACCEPT = 0.60   # порог "совпало"
+V_T_MARGIN = 0.08   # допустимый отрыв лучшего кандидата от ожидаемого
+V_T_FLOOR = 0.35    # ниже — скан нечитаем, сразу флаг
+V_ZONE1 = (0.035, 0.505, 0.215, 0.345)   # строка "Код KKS: ..." (доли страницы)
+V_ZONE2 = (0.035, 0.505, 0.660, 0.900)   # таблица 1: шапка + первая строка
+V_PAD1 = (0.020, 0.520, 0.185, 0.375)    # поисковое окно зоны 1
+V_PAD2 = (0.020, 0.520, 0.640, 0.920)    # поисковое окно зоны 2
+V_ETALON_DPI = 104
+V_ANGLES = (0.0, -1.5, 1.5)
 
 # =============================================================================
 #  СПРАВОЧНИК ИЗ 4.pdf
@@ -80,6 +96,14 @@ _CYR2LAT = str.maketrans("ЕАМСОРТХКВНУІЅЈЁ", "EAMCOPTXKBHUISJE")
 def norm_type(s: str) -> str:
     s = (s or "").strip().upper().translate(_CYR2LAT)
     s = s.replace("–", "-").replace("—", "-").replace("‑", "-")
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def norm_verify(s: str) -> str:
+    s = (s or "").upper().translate(_CYR2LAT)
+    s = s.replace("–", "-").replace("—", "-").replace("‑", "-")
+    s = s.replace("_", "-").replace("~", "-")
     s = re.sub(r"\s+", "", s)
     return s
 
@@ -524,11 +548,7 @@ def safe_fname(s):
     return re.sub(r'[\\/:*?"<>|]', "_", s).strip()
 
 
-# =============================================================================
-#  СКАНИРОВАННЫЕ ФАЙЛЫ
-# =============================================================================
 def scan_files(folder):
-    """Все файлы папки (кроме скрытых/системных и служебных) — кандидаты на переименование."""
     out = []
     for nm in os.listdir(folder):
         p = os.path.join(folder, nm)
@@ -539,7 +559,7 @@ def scan_files(folder):
         try:
             st = os.stat(p)
             attrs = getattr(st, "st_file_attributes", 0)
-            if attrs & 0x2 or attrs & 0x4:  # HIDDEN / SYSTEM
+            if attrs & 0x2 or attrs & 0x4:
                 continue
         except Exception:
             pass
@@ -548,7 +568,6 @@ def scan_files(folder):
 
 
 def scan_order(files):
-    """Порядок сканирования: по дате создания файла, от раннего к позднему."""
     return sorted(files, key=lambda p: (os.path.getctime(p), os.path.basename(p).lower()))
 
 
@@ -903,18 +922,21 @@ def render_label(c, rec, man, lang, page_no, fs=10.0, dry=False):
     return y0 - min(L.y, R.y)
 
 
+def choose_label_fs(rec, man, lang, num=1):
+    for fs in (10.0, 9.5, 9.0, 8.5, 8.0, 7.5, 7.0):
+        if render_label(None, rec, man, lang, num, fs=fs, dry=True) <= AVAIL:
+            return fs
+    return 7.0
+
+
 def make_labels_pdf(path, records, man, lang, numbers, progress=None):
     c = canvas.Canvas(path, pagesize=landscape(A4))
     c.setTitle("Этикетки / Data Sheets " + ("RU" if lang == "ru" else "EN"))
     c.setAuthor("ELOX-PROM JSC")
     for i, rec in enumerate(records):
         num = numbers[i]
-        size = 10.0
-        for fs in (10.0, 9.5, 9.0, 8.5, 8.0, 7.5, 7.0):
-            size = fs
-            if render_label(c, rec, man, lang, num, fs=fs, dry=True) <= AVAIL:
-                break
-        render_label(c, rec, man, lang, num, fs=size, dry=False)
+        fs = choose_label_fs(rec, man, lang, num)
+        render_label(c, rec, man, lang, num, fs=fs, dry=False)
         c.showPage()
         if progress:
             progress(i + 1)
@@ -1099,6 +1121,226 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
         if progress:
             progress(i)
     c.save()
+# =============================================================================
+#  СВЕРКА СКАНОВ (вариант А: корреляция с эталоном; OCR PP-OCRv6 — резерв)
+# =============================================================================
+def _imread_gray(path):
+    import cv2
+    import numpy as np
+    data = np.fromfile(path, dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise ValueError(f"Не читается изображение: {path}")
+    return img
+
+
+def _imwrite_gray(path, arr):
+    import cv2
+    ok, buf = cv2.imencode(".png", arr)
+    if ok:
+        buf.tofile(path)
+    return ok
+
+
+def dhash(arr):
+    import cv2
+    small = cv2.resize(arr, (9, 8), interpolation=cv2.INTER_AREA)
+    bits = (small[:, 1:] > small[:, :-1]).flatten()
+    v = 0
+    for b in bits:
+        v = (v << 1) | int(b)
+    return v
+
+
+def _popcount(x):
+    return bin(x).count("1")
+
+
+def _band(arr, pad):
+    h, w = arr.shape
+    return arr[int(h * pad[2]):int(h * pad[3]), int(w * pad[0]):int(w * pad[1])]
+
+
+def _rot(img, ang):
+    import cv2
+    h, w = img.shape
+    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, 1.0)
+    return cv2.warpAffine(img, m, (w, h), borderValue=255)
+
+
+def scan_gray(path, width):
+    """Серый массив скана шириной width px; возврат (arr, был_поворот_90)."""
+    import cv2
+    import numpy as np
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        import fitz
+        doc = fitz.open(path)
+        page = doc[0]
+        dpi = width / (page.rect.width / 72.0)
+        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+        arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
+        doc.close()
+    else:
+        img = _imread_gray(path)
+        h, w = img.shape
+        arr = cv2.resize(img, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA)
+    rot = False
+    if arr.shape[0] > arr.shape[1]:
+        arr = np.ascontiguousarray(np.rot90(arr, 1))
+        rot = True
+    return arr, rot
+
+
+_OCR = []
+
+
+def get_ocr():
+    """RapidOCR v3 (PP-OCRv6 по умолчанию); fallback — старый rapidocr_onnxruntime."""
+    if not _OCR:
+        try:
+            from rapidocr import RapidOCR
+        except Exception:
+            from rapidocr_onnxruntime import RapidOCR
+        _OCR.append(RapidOCR())
+    return _OCR[0]
+
+
+def _ocr_texts(res):
+    if res is None:
+        return []
+    if hasattr(res, "txts"):
+        return [t for t in (res.txts or [])]
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], list):
+        return [r[1] for r in res[0] if isinstance(r, (list, tuple)) and len(r) > 1]
+    if isinstance(res, list):
+        return [r[1] for r in res if isinstance(r, (list, tuple)) and len(r) > 1]
+    return []
+
+
+def ocr_confirms(arr_hi, rec):
+    """Резерв: OCR двух зон (PP-OCRv6). True/False — подтверждено; None — OCR недоступен."""
+    try:
+        eng = get_ocr()
+    except Exception:
+        return None
+    texts = []
+    for zone in (V_ZONE1, V_ZONE2):
+        crop = _band(arr_hi, zone)
+        try:
+            texts += _ocr_texts(eng(crop))
+        except Exception:
+            return None
+    blob = norm_verify(" ".join(texts))
+    k, t = norm_verify(rec["kks"]), norm_verify(rec["tail"])
+    return bool(k and t and k in blob and t in blob)
+
+
+def latest_cache(lang):
+    base = os.path.join(app_dir(), VERIFY_CACHE)
+    if not os.path.isdir(base):
+        return None
+    dirs = [d for d in os.listdir(base)
+            if d.startswith(lang + "_") and os.path.isdir(os.path.join(base, d))]
+    if not dirs:
+        return None
+    return os.path.join(base, sorted(dirs)[-1])
+
+
+def build_verify_cache(records, man, lang, numbers):
+    """Эталоны двух зон извлекаются из сгенерированного PDF (точное соответствие печати)."""
+    import fitz
+    import numpy as np
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=landscape(A4))
+    for i, rec in enumerate(records):
+        fs = choose_label_fs(rec, man, lang, numbers[i])
+        render_label(c, rec, man, lang, numbers[i], fs=fs, dry=False)
+        c.showPage()
+    c.save()
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    cache_dir = os.path.join(app_dir(), VERIFY_CACHE, f"{lang}_{stamp}")
+    os.makedirs(cache_dir, exist_ok=True)
+    doc = fitz.open("pdf", buf.getvalue())
+    items = []
+    for i, page in enumerate(doc):
+        pix = page.get_pixmap(dpi=V_ETALON_DPI, colorspace=fitz.csGRAY)
+        arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+        for zn, zone in (("z1", V_ZONE1), ("z2", V_ZONE2)):
+            _imwrite_gray(os.path.join(cache_dir, f"{i:04d}_{zn}.png"), _band(arr, zone))
+        rec = records[i]
+        items.append({"idx": i, "row": rec["row"], "kks": rec["kks"], "tail": rec["tail"]})
+    doc.close()
+    with open(os.path.join(cache_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"lang": lang, "dpi": V_ETALON_DPI, "items": items}, f, ensure_ascii=False)
+    return cache_dir
+
+
+class VerifyDB:
+    def __init__(self, cache_dir):
+        self.dir = cache_dir
+        with open(os.path.join(cache_dir, "manifest.json"), encoding="utf-8") as f:
+            man = json.load(f)
+        self.items = man["items"]
+        self.tmpl, self.hashes = {}, []
+        for it in self.items:
+            i = it["idx"]
+            t1 = _imread_gray(os.path.join(cache_dir, f"{i:04d}_z1.png"))
+            t2 = _imread_gray(os.path.join(cache_dir, f"{i:04d}_z2.png"))
+            self.tmpl[i] = (t1, t2)
+            self.hashes.append((dhash(t1), dhash(t2), i))
+
+    def candidates(self, q1, q2, k=6):
+        d = sorted(self.hashes, key=lambda t: _popcount(t[0] ^ q1) + _popcount(t[1] ^ q2))
+        return [t[2] for t in d[:k]]
+
+    def score(self, idx, gray, angles):
+        import cv2
+        h, w = gray.shape
+        vals = []
+        for zn, pad in ((0, V_PAD1), (1, V_PAD2)):
+            band = _band(gray, pad)
+            tmpl = self.tmpl[idx][zn]
+            bs = cv2.resize(band, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            ts = cv2.resize(tmpl, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            best = 0.0
+            for ang in angles:
+                b = bs if ang == 0 else _rot(bs, ang)
+                if ts.shape[0] >= b.shape[0] or ts.shape[1] >= b.shape[1]:
+                    continue
+                r = cv2.matchTemplate(b, ts, cv2.TM_CCOEFF_NORMED)
+                _, mx, _, _ = cv2.minMaxLoc(r)
+                best = max(best, mx)
+            vals.append(best)
+        return sum(vals) / len(vals) if vals else 0.0
+
+
+def verify_scan(db, path, rec_exp, idx_exp):
+    """Возврат (ok, score, best_idx, best_score, ocr_used)."""
+    import cv2
+    arr_hi, rot = scan_gray(path, 2200)
+    arr = cv2.resize(arr_hi, (1200, max(1, int(arr_hi.shape[0] * 1200 / 2200))),
+                     interpolation=cv2.INTER_AREA)
+    angles = list(V_ANGLES) + ([180.0, 178.5, 181.5] if rot else [])
+    q1, q2 = dhash(_band(arr, V_PAD1)), dhash(_band(arr, V_PAD2))
+    cands = db.candidates(q1, q2, 6)
+    s_exp = db.score(idx_exp, arr, angles) if idx_exp in db.tmpl else 0.0
+    best_i, s_best = idx_exp, s_exp
+    for cidx in cands:
+        sc = db.score(cidx, arr, angles)
+        if sc > s_best:
+            best_i, s_best = cidx, sc
+    ocr_used = False
+    if s_exp >= V_T_ACCEPT and s_exp >= s_best - V_T_MARGIN:
+        return True, s_exp, best_i, s_best, ocr_used
+    if V_T_FLOOR <= s_exp < V_T_ACCEPT or (s_best >= V_T_ACCEPT and s_exp >= s_best - 0.25):
+        res = ocr_confirms(arr_hi, rec_exp)
+        ocr_used = True
+        if res is True:
+            return True, s_exp, best_i, s_best, ocr_used
+        if res is None:
+            return False, s_exp, best_i, s_best, ocr_used
+    return False, s_exp, best_i, s_best, ocr_used
 
 
 # =============================================================================
@@ -1115,14 +1357,15 @@ FIELDS = [
     ("contract", "Договор № … от …", "ЭП-100/24 от 30.05.2024", 46),
 ]
 SETTINGS_FILE = "elox_labels_settings.json"
+LANG_NAMES = {"ru": "Русский", "en": "Английский"}
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("940x820")
-        self.minsize(900, 780)
+        self.geometry("960x860")
+        self.minsize(920, 820)
         self.records, self.xls_path = [], None
         self.scan_folder = None
         self.vars = {}
@@ -1177,6 +1420,9 @@ class App(tk.Tk):
         ttk.Label(f_opt2, text="ПСИ-1483/26- № (начало нумерации):").pack(side="left")
         self.psi_start = tk.StringVar(value="013")
         ttk.Entry(f_opt2, textvariable=self.psi_start, width=8).pack(side="left", padx=6)
+        self.make_etalons = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f_opt2, text="Подготовить эталоны для сверки (при генерации этикеток)",
+                        variable=self.make_etalons).pack(side="left", padx=(24, 0))
 
         f_btn = ttk.Frame(self)
         f_btn.pack(fill="x", padx=10, pady=6)
@@ -1191,7 +1437,6 @@ class App(tk.Tk):
         self.btn_psi_ru.grid(row=1, column=0, sticky="ew", padx=(0, 5), pady=(5, 0), ipady=8)
         self.btn_psi_en.grid(row=1, column=1, sticky="ew", padx=(5, 0), pady=(5, 0), ipady=8)
 
-        # ---------- 3. переименование сканов ----------
         f_scan = ttk.LabelFrame(self, text="3. Переименование отсканированных этикеток")
         f_scan.pack(fill="x", padx=10, pady=4)
         r1 = ttk.Frame(f_scan)
@@ -1203,6 +1448,14 @@ class App(tk.Tk):
         r2.pack(fill="x", **pad)
         self.btn_rename = ttk.Button(r2, text="Переименовать", command=self.rename_scanned)
         self.btn_rename.pack(side="left")
+        self.verify_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r2, text="Сверить после переименования",
+                        variable=self.verify_on).pack(side="left", padx=(14, 0))
+        ttk.Label(r2, text="язык сканов:").pack(side="left", padx=(14, 2))
+        self.scan_lang_var = tk.StringVar(value="ru")
+        cb = ttk.Combobox(r2, textvariable=self.scan_lang_var, state="readonly", width=10,
+                          values=["ru", "en"])
+        cb.pack(side="left")
         self.lbl_scan_info = ttk.Label(r2, text="", foreground="#0a6")
         self.lbl_scan_info.pack(side="left", padx=10)
 
@@ -1253,7 +1506,6 @@ class App(tk.Tk):
             self.say("Нет подходящих строк. Проверьте номер начальной строки и столбцы E/G/H/J.")
         self._refresh_scan_info()
 
-    # ---------------- сканы ----------------
     def choose_scan_folder(self):
         folder = filedialog.askdirectory(title="Папка с отсканированными этикетками")
         if not folder:
@@ -1267,67 +1519,11 @@ class App(tk.Tk):
         txt = ""
         if self.scan_folder and os.path.isdir(self.scan_folder):
             n = len(scan_files(self.scan_folder))
-            txt = f"файлов в папке: {n}; строк в .xls: {len(self.records)}"
+            txt = f"файлов: {n}; строк .xls: {len(self.records)}"
+            c = latest_cache(self.scan_lang_var.get())
+            txt += f"; эталоны: {os.path.basename(c) if c else 'нет'}"
         self.lbl_scan_info.config(text=txt)
 
-    def rename_scanned(self):
-        if not self.records:
-            messagebox.showwarning("Нет данных", "Сначала загрузите .xls файл.")
-            return
-        if not self.scan_folder or not os.path.isdir(self.scan_folder):
-            messagebox.showwarning("Нет папки", "Сначала выберите папку с отсканированными этикетками.")
-            return
-        ordered = order_records(self.records, self.sort_by_code.get())
-        files = scan_order(scan_files(self.scan_folder))
-        if len(files) != len(ordered):
-            msg = (f"Количество не совпадает:\nфайлов в папке: {len(files)}\n"
-                   f"строк в отчёте .xls: {len(ordered)}\nПереименование не выполнено.")
-            messagebox.showerror("Несоответствие количества", msg)
-            self.say("⚠ " + msg.replace("\n", "; "))
-            return
-        # план имён: i-й по дате создания файл -> i-я запись текущего порядка
-        used, plan = {}, []
-        for p, rec in zip(files, ordered):
-            base = f"{safe_fname(rec['kks'])}_{safe_fname(rec['tail'])}"
-            n = used.get(base, 0)
-            used[base] = n + 1
-            name = base if n == 0 else f"{base}_{n + 1}"
-            plan.append((p, name + os.path.splitext(p)[1]))
-        preview = "\n".join(f"{os.path.basename(p)}  →  {nm}" for p, nm in plan[:5])
-        if len(plan) > 5:
-            preview += f"\n… всего {len(plan)}"
-        mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
-        if not messagebox.askyesno(
-                "Переименование",
-                f"Порядок: по дате создания файлов (от раннего к позднему), {mode}.\n"
-                f"Будут переименованы {len(plan)} файлов:\n{preview}\n\nПродолжить?"):
-            return
-        # двухэтапное переименование (безопасно при повторном запуске и совпадениях имён)
-        try:
-            tmp = []
-            for i, (p, _) in enumerate(plan):
-                t = os.path.join(os.path.dirname(p), f"__rename_tmp_{i:04d}__{os.path.splitext(p)[1]}")
-                os.replace(p, t)
-                tmp.append((t, plan[i][1]))
-            done = []
-            for t, nm in tmp:
-                dst = os.path.join(os.path.dirname(t), nm)
-                os.replace(t, dst)
-                done.append(dst)
-        except Exception as e:
-            messagebox.showerror("Ошибка переименования", str(e))
-            self.say("ОШИБКА переименования: " + traceback.format_exc())
-            self._refresh_scan_info()
-            return
-        self.say(f"Переименовано файлов: {len(done)} (порядок по дате создания, {mode})")
-        for p, nm in plan[:20]:
-            self.say(f"  {os.path.basename(p)}  →  {nm}")
-        if len(plan) > 20:
-            self.say(f"  … и ещё {len(plan) - 20}")
-        self._refresh_scan_info()
-        messagebox.showinfo("Готово", f"Переименовано файлов: {len(done)}.")
-
-    # ---------------- генерация ----------------
     def manual(self):
         m = {k: v.get().strip() for k, v in self.vars.items()}
         for key in ("safety", "seismic", "life", "shelf", "warranty", "plan", "contract"):
@@ -1339,6 +1535,7 @@ class App(tk.Tk):
         m["psi_start"] = int(digits)
         return m
 
+    # ---------------- генерация ----------------
     def generate(self, lang, kind):
         if not self.records:
             messagebox.showwarning("Нет данных", "Сначала загрузите .xls файл.")
@@ -1406,12 +1603,123 @@ class App(tk.Tk):
                     else:
                         make_psi_pdf(path, payload, man, lang, progress=prog)
                     done += len(payload)
+                if kind == "label" and self.make_etalons.get():
+                    t0 = datetime.datetime.now()
+                    cache = build_verify_cache(ordered, man, lang, nums)
+                    dt = (datetime.datetime.now() - t0).total_seconds()
+                    self.after(0, lambda c=cache, s=dt: (
+                        self.say(f"Эталоны для сверки: {c} ({s:.0f} с)"),
+                        self.after(0, self._refresh_scan_info)))
                 self.after(0, lambda: self._done(targets))
             except Exception as e:
                 tb = traceback.format_exc()
                 self.after(0, lambda: self._fail(str(e), tb))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- переименование + сверка ----------------
+    def rename_scanned(self):
+        if not self.records:
+            messagebox.showwarning("Нет данных", "Сначала загрузите .xls файл.")
+            return
+        if not self.scan_folder or not os.path.isdir(self.scan_folder):
+            messagebox.showwarning("Нет папки", "Сначала выберите папку с отсканированными этикетками.")
+            return
+        ordered = order_records(self.records, self.sort_by_code.get())
+        files = scan_order(scan_files(self.scan_folder))
+        if len(files) != len(ordered):
+            msg = (f"Количество не совпадает:\nфайлов в папке: {len(files)}\n"
+                   f"строк в отчёте .xls: {len(ordered)}\nПереименование не выполнено.")
+            messagebox.showerror("Несоответствие количества", msg)
+            self.say("⚠ " + msg.replace("\n", "; "))
+            return
+        db, cache = None, None
+        verify = self.verify_on.get()
+        lang = self.scan_lang_var.get()
+        if verify:
+            cache = latest_cache(lang)
+            if not cache:
+                messagebox.showerror("Нет эталонов",
+                                     "Эталоны для сверки не найдены.\nСгенерируйте этикетки с галочкой "
+                                     "«Подготовить эталоны для сверки» или снимите галочку «Сверить после переименования».")
+                return
+            try:
+                db = VerifyDB(cache)
+            except Exception as e:
+                messagebox.showerror("Ошибка эталонов", str(e))
+                return
+            if len(db.items) != len(ordered):
+                messagebox.showerror("Ошибка эталонов",
+                                     f"Эталоны ({len(db.items)}) не соответствуют числу строк ({len(ordered)}). "
+                                     "Перегенерируйте эталоны.")
+                return
+        mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
+        vtxt = f"\nСверка: включена, эталоны {os.path.basename(cache)}, язык {LANG_NAMES[lang]}." if verify else "\nСверка: выключена."
+        if not messagebox.askyesno(
+                "Переименование",
+                f"Порядок файлов: по дате создания, {mode}.{vtxt}\n"
+                f"Будут переименованы {len(files)} файлов. Продолжить?"):
+            return
+        self.btn_rename.state(["disabled"])
+        self.pb.configure(value=0, maximum=len(files))
+
+        def work():
+            import os as _os
+            plan, flagged = [], []
+            try:
+                for i, (p, rec) in enumerate(zip(files, ordered)):
+                    ok, note = True, ""
+                    if db:
+                        try:
+                            ok, s_exp, b_i, s_best, ocr_used = verify_scan(db, p, rec, i)
+                            note = f"оценка {s_exp:.2f}" + (f" (лучшая {s_best:.2f}, строка {db.items[b_i]['row']})" if b_i != i else "") + (" +OCR" if ocr_used else "")
+                        except Exception as e:
+                            ok, note = False, f"ошибка сверки: {e}"
+                    if not ok:
+                        flagged.append((os.path.basename(p), rec["row"], note))
+                    plan.append((p, rec, ok, note))
+                    self.after(0, lambda v=i + 1: self.pb.configure(value=v))
+                used, final = {}, []
+                for p, rec, ok, note in plan:
+                    base = f"{safe_fname(rec['kks'])}_{safe_fname(rec['tail'])}"
+                    n = used.get(base, 0)
+                    used[base] = n + 1
+                    name = base if n == 0 else f"{base}_{n + 1}"
+                    if not ok:
+                        name += FLAG
+                    final.append((p, name + os.path.splitext(p)[1], note))
+                tmp = []
+                for i, (p, _, _) in enumerate(final):
+                    t = _os.path.join(_os.path.dirname(p), f"__rename_tmp_{i:04d}__{os.path.splitext(p)[1]}")
+                    _os.replace(p, t)
+                    tmp.append(t)
+                done_names = []
+                for t, (p, nm, note) in zip(tmp, final):
+                    dst = _os.path.join(_os.path.dirname(t), nm)
+                    _os.replace(t, dst)
+                    done_names.append((os.path.basename(p), nm, note))
+                self.after(0, lambda: self._rename_done(done_names, flagged))
+            except Exception as e:
+                tb = traceback.format_exc()
+                self.after(0, lambda: self._fail(str(e), tb))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _rename_done(self, done_names, flagged):
+        self.btn_rename.state(["!disabled"])
+        self.pb.configure(value=self.pb["maximum"])
+        self.say(f"Переименовано файлов: {len(done_names)}; помечено {FLAG}: {len(flagged)}")
+        for old, nm, note in done_names[:15]:
+            self.say(f"  {old}  →  {nm}" + (f"  [{note}]" if note else ""))
+        if len(done_names) > 15:
+            self.say(f"  … и ещё {len(done_names) - 15}")
+        for old, row, note in flagged:
+            self.say(f"⚠ требует проверки: {old} (ожидалась строка {row}; {note})")
+        self._refresh_scan_info()
+        msg = f"Переименовано файлов: {len(done_names)}."
+        if flagged:
+            msg += f"\nПомечено {FLAG}: {len(flagged)} — проверьте их вручную."
+        messagebox.showinfo("Готово", msg)
 
     def _done(self, targets):
         for b in (self.btn_ru, self.btn_en, self.btn_psi_ru, self.btn_psi_en):
@@ -1431,6 +1739,7 @@ class App(tk.Tk):
     def _fail(self, msg, tb):
         for b in (self.btn_ru, self.btn_en, self.btn_psi_ru, self.btn_psi_en):
             b.state(["!disabled"])
+        self.btn_rename.state(["!disabled"])
         self.say("ОШИБКА: " + tb)
         messagebox.showerror("Ошибка", msg)
 
@@ -1450,6 +1759,9 @@ class App(tk.Tk):
         data["show_doc"] = self.show_doc.get()
         data["sort_by_code"] = self.sort_by_code.get()
         data["psi_start"] = self.psi_start.get()
+        data["verify_on"] = self.verify_on.get()
+        data["scan_lang"] = self.scan_lang_var.get()
+        data["make_etalons"] = self.make_etalons.get()
         try:
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1468,6 +1780,9 @@ class App(tk.Tk):
             self.show_doc.set(bool(data.get("show_doc", True)))
             self.sort_by_code.set(bool(data.get("sort_by_code", True)))
             self.psi_start.set(str(data.get("psi_start", "013")))
+            self.verify_on.set(bool(data.get("verify_on", True)))
+            self.scan_lang_var.set(data.get("scan_lang", "ru"))
+            self.make_etalons.set(bool(data.get("make_etalons", True)))
         except Exception:
             pass
 
