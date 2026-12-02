@@ -15,16 +15,14 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install reportlab xlrd openpyxl pyinstaller
+        run: pip install reportlab xlrd openpyxl pyinstaller numpy opencv-python-headless PyMuPDF rapidocr
 
       - name: Build exe
         shell: pwsh
         run: |
-          if (Test-Path logo.png) {
-            pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
-          } else {
-            pyinstaller --onefile --noconsole --name EloxLabels elox_labels.py
-          }
+          $a = @("--onefile","--noconsole","--name","EloxLabels","--collect-all","rapidocr","--collect-all","onnxruntime")
+          if (Test-Path logo.png) { $a += @("--add-data","logo.png;.") }
+          pyinstaller @a elox_labels.py
 
       - name: Upload exe
         uses: actions/upload-artifact@v4
