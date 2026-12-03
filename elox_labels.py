@@ -7,8 +7,8 @@
 Переименование отсканированных этикеток + быстрая сверка без OCR и без файлов на диске:
 эталоны (подчёркнутый KKS и обозначение из таблицы 1) рендерятся в памяти в момент
 нажатия "Переименовать" и ищутся в скане нормированной корреляцией.
-Учтены: приоритетное положение скана (портрет, поворот 90° по часовой), перекос ±2°,
-масштаб 0.96–1.04, ранний стоп перебора.
+Устойчивость: нормализация масштаба/полей по чернильной рамке контента,
+приоритет ориентации как у типового скана, ранний стоп, допуск перекоса ±1-2°.
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
 
@@ -50,12 +50,10 @@ V_DPI = V_SCAN_W / (297.0 / 25.4)     # эквивалентный DPI этик�
 V_BAND1 = (0.03, 0.51, 0.24, 0.38)    # полоса поиска KKS (доли страницы)
 V_BAND2 = (0.03, 0.51, 0.70, 0.86)    # полоса поиска таблицы 1
 V_T_ACCEPT = 0.50                     # порог "совпало" (минимум по двум зонам)
-# кандидаты трансформации эталона: (масштаб, перекос в градусах); обычный случай первый
-V_PARAMS = [(1.0, 0.0), (1.0, 1.0), (1.0, -1.0), (0.98, 0.0), (1.02, 0.0),
-            (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0)]
-# приоритет поворотов: портретный скан как в типовом образце — 90° по часовой (k=3) первым
-V_ROT_PORT = (3, 1)
-V_ROT_LAND = (0, 2)
+V_ROT_ORDER = (3, 1, 0, 2)            # приоритет поворотов: типовое положение скана первым
+V_CANV_W, V_CANV_H = 1200, 850        # холст страницы в px (эквивалент V_DPI)
+V_CONT_W = 1093                       # ширина печатной области этикетки в px (269 мм)
+V_OFF_X, V_OFF_Y = 56, 48             # отступы печатной области на холсте (14 мм, 12 мм)
 
 # =============================================================================
 #  СПРАВОЧНИК ИЗ 4.pdf
@@ -1120,8 +1118,8 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
 #  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
 #  Эталоны = плотные изображения двух печатных строк (подчёркнутый KKS и обозначение
 #  из таблицы 1), отрендеренные в памяти тем же шрифтом/кеглем, что и на этикетке.
-#  Поиск: приоритетный поворот (портрет как в типовом скане), перекос ±2°,
-#  масштаб 0.96–1.04, нормированная корреляция, ранний стоп.
+#  Устойчивость: чернильная рамка контента убирает поля/масштаб скана; порядок
+#  поворотов начинает с типового положения скана; перекос ±1-2° терпит поисковое окно.
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1149,15 +1147,35 @@ def _load_gray_native(path):
     return _imread_gray(path)
 
 
-def _crop_content(arr, pad=2):
+def _content_crop(gray):
+    """Обрезка по чернильной рамке содержимого: убирает поля сканера и масштаб."""
+    import cv2
     import numpy as np
-    mask = arr < 240
-    if not mask.any():
-        return arr
-    ys, xs = np.where(mask)
-    y0, y1 = max(int(ys.min()) - pad, 0), min(int(ys.max()) + pad + 1, arr.shape[0])
-    x0, x1 = max(int(xs.min()) - pad, 0), min(int(xs.max()) + pad + 1, arr.shape[1])
-    return arr[y0:y1, x0:x1]
+    h, w = gray.shape
+    m = int(min(h, w) * 0.01) + 2
+    g = gray[m:h - m, m:w - m]
+    blur = cv2.GaussianBlur(g, (3, 3), 0)
+    _, bw = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    ys, xs = np.where(bw > 0)
+    if len(xs) < 200:
+        return None
+    return g[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _to_canvas(crop):
+    """Приведение контента к стандартному холсту страницы (масштаб и поля исчезают)."""
+    import cv2
+    import numpy as np
+    ch, cw = crop.shape
+    nh = max(1, int(round(ch * (V_CONT_W / float(cw)))))
+    r = cv2.resize(crop, (V_CONT_W, nh), interpolation=cv2.INTER_AREA)
+    canv = np.full((V_CANV_H, V_CANV_W), 255, np.uint8)
+    if nh > V_CANV_H - V_OFF_Y:
+        r = r[:V_CANV_H - V_OFF_Y]
+        nh = V_CANV_H - V_OFF_Y
+    canv[V_OFF_Y:V_OFF_Y + nh, V_OFF_X:V_OFF_X + V_CONT_W] = r
+    return canv
 
 
 def _render_tight(text, fs, align):
@@ -1175,11 +1193,17 @@ def _render_tight(text, fs, align):
     pix = doc[0].get_pixmap(dpi=V_DPI, colorspace=fitz.csGRAY)
     arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
     doc.close()
-    return _crop_content(arr)
+    mask = arr < 240
+    if not mask.any():
+        return arr
+    ys, xs = np.where(mask)
+    y0, y1 = max(int(ys.min()) - 2, 0), min(int(ys.max()) + 3, arr.shape[0])
+    x0, x1 = max(int(xs.min()) - 2, 0), min(int(xs.max()) + 3, arr.shape[1])
+    return arr[y0:y1, x0:x1]
 
 
 def build_templates(rec, man):
-    """Эталоны (kks, tail) половинного разрешения для кеглей RU/EN."""
+    """Эталоны (kks, tail) для кеглей RU/EN; кегли обычно совпадают — дубли убираются."""
     import cv2
     temps, seen = [], set()
     for lang in ("ru", "en"):
@@ -1196,72 +1220,40 @@ def build_templates(rec, man):
     return temps
 
 
-def _tpl_transform(t, s, a):
-    """Масштаб s и поворот a (градусы) маленького эталона + обрезка по контенту."""
-    import cv2
-    if s != 1.0:
-        t = cv2.resize(t, None, fx=s, fy=s,
-                       interpolation=cv2.INTER_AREA if s < 1.0 else cv2.INTER_LINEAR)
-    if a:
-        h, w = t.shape
-        m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), a, 1.0)
-        cos, sin = abs(m[0, 0]), abs(m[0, 1])
-        nw, nh = int(h * sin + w * cos) + 2, int(h * cos + w * sin) + 2
-        m[0, 2] += nw / 2.0 - w / 2.0
-        m[1, 2] += nh / 2.0 - h / 2.0
-        t = cv2.warpAffine(t, m, (nw, nh), borderValue=255)
-        t = _crop_content(t, pad=1)
-    return t
-
-
-def _band(arr, pad):
-    h, w = arr.shape
-    return arr[int(h * pad[2]):int(h * pad[3]), int(w * pad[0]):int(w * pad[1])]
-
-
-def _match(band, tpl):
-    import cv2
-    if tpl.shape[0] >= band.shape[0] or tpl.shape[1] >= band.shape[1]:
-        return 0.0
-    r = cv2.matchTemplate(band, tpl, cv2.TM_CCOEFF_NORMED)
-    _, mx, _, _ = cv2.minMaxLoc(r)
-    return float(mx)
-
-
 def verify_scan(path, rec, man):
-    """Возврат (ok, score, [s_kks, s_tail], поворот, перекос, масштаб). Ничего на диск не пишется."""
+    """Возврат (ok, score, [s_kks, s_tail], поворот). Ничего на диск не пишется."""
     import cv2
     import numpy as np
     native = _load_gray_native(path)
     temps = build_templates(rec, man)
-    # трансформации эталонов готовятся один раз на скан
-    variants = []
-    for (s, a) in V_PARAMS:
-        vl = []
-        for t1, t2 in temps:
-            vl.append((_tpl_transform(t1, s, a), _tpl_transform(t2, s, a)))
-        variants.append(((s, a), vl))
-    h, w = native.shape
-    rots = V_ROT_LAND if w >= h else V_ROT_PORT
-    best = (0.0, [0.0, 0.0], rots[0], 0.0, 1.0)
-    for k in rots:
-        a0 = native if k == 0 else np.ascontiguousarray(np.rot90(native, k))
-        ah, aw = a0.shape
-        g = cv2.resize(a0, (V_SCAN_W, max(1, int(ah * V_SCAN_W / aw))), interpolation=cv2.INTER_AREA)
-        g2 = cv2.resize(g, (g.shape[1] // 2, g.shape[0] // 2), interpolation=cv2.INTER_AREA)
-        band1 = _band(g2, V_BAND1)
-        band2 = _band(g2, V_BAND2)
-        for (s, ang), vl in variants:
-            s1 = max(_match(band1, t1) for t1, _ in vl)
-            if s1 < 0.30:
-                continue
-            s2 = max(_match(band2, t2) for _, t2 in vl)
-            sc = min(s1, s2)
-            if sc > best[0]:
-                best = (sc, [s1, s2], k, ang, s)
-            if sc >= V_T_ACCEPT:
-                return True, sc, [s1, s2], k, ang, s
-    return best[0] >= V_T_ACCEPT, best[0], best[1], best[2], best[3], best[4]
+    best_s, best_pair, best_k = 0.0, [0.0, 0.0], -1
+    for k in V_ROT_ORDER:                      # типовое положение скана пробуется первым
+        a = native if k == 0 else np.ascontiguousarray(np.rot90(native, k))
+        crop = _content_crop(a)
+        if crop is None or crop.shape[1] <= crop.shape[0]:
+            continue                           # ориентация отсечена по пропорциям контента
+        canv = _to_canvas(crop)
+        g2 = cv2.resize(canv, (V_CANV_W // 2, V_CANV_H // 2), interpolation=cv2.INTER_AREA)
+        bh, bw = g2.shape
+        pair = []
+        for band_rat, zi in ((V_BAND1, 0), (V_BAND2, 1)):
+            band = g2[int(bh * band_rat[2]):int(bh * band_rat[3]),
+                      int(bw * band_rat[0]):int(bw * band_rat[1])]
+            bs = 0.0
+            for t1, t2 in temps:
+                t = t1 if zi == 0 else t2
+                if t.shape[0] >= band.shape[0] or t.shape[1] >= band.shape[1]:
+                    continue
+                r = cv2.matchTemplate(band, t, cv2.TM_CCOEFF_NORMED)
+                _, mx, _, _ = cv2.minMaxLoc(r)
+                bs = max(bs, mx)
+            pair.append(bs)
+        s = min(pair) if pair else 0.0
+        if s > best_s:
+            best_s, best_pair, best_k = s, pair, k
+        if best_s >= V_T_ACCEPT:
+            break                              # ранний стоп: совпало на приоритетном повороте
+    return best_s >= V_T_ACCEPT, best_s, best_pair, best_k
 
 
 # =============================================================================
@@ -1558,9 +1550,9 @@ class App(tk.Tk):
                     ok, note = True, ""
                     if verify:
                         try:
-                            ok, s, pair, k, ang, sc = verify_scan(p, rec, man)
+                            ok, s, pair, k = verify_scan(p, rec, man)
                             note = (f"оценки KKS {pair[0]:.2f} / обозн. {pair[1]:.2f}, "
-                                    f"поворот {k*90}°, перекос {ang:g}°, масштаб {sc:.2f}")
+                                    f"поворот {k * 90}°" if k >= 0 else "оценки 0.00 / 0.00")
                         except Exception as e:
                             ok, note = False, f"ошибка сверки: {e}"
                     if not ok:
