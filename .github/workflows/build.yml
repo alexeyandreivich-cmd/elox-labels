@@ -17,17 +17,10 @@ jobs:
       - name: Install dependencies
         run: pip install reportlab xlrd openpyxl pyinstaller numpy opencv-python-headless PyMuPDF
 
-      - name: Install UPX (optional, reduces exe size)
-        shell: pwsh
-        continue-on-error: true
-        run: choco install upx -y
-
       - name: Build exe
         shell: pwsh
         run: |
           $a = @("--onefile","--noconsole","--name","EloxLabels")
-          $u = Get-Command upx -ErrorAction SilentlyContinue
-          if ($u) { $a += @("--upx-dir", (Split-Path $u.Source)) }
           if (Test-Path logo.png) { $a += @("--add-data","logo.png;.") }
           pyinstaller @a elox_labels.py
 
