@@ -4,9 +4,9 @@
 Справочник типов и кодов — из файла 4.pdf. Макеты: этикетка (альбомный, 2 колонки),
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип вшивается в exe через --add-data "logo.png;.".
-Переименование отсканированных этикеток + сверка содержимого скана (вариант А:
-корреляция с эталоном, без OCR; OCR PP-OCRv6 через rapidocr v3 — только резерв
-для "серой зоны" оценок).
+Переименование отсканированных этикеток + быстрая сверка без OCR и без файлов на диске:
+эталоны (подчёркнутый KKS и обозначение из таблицы 1) рендерятся в памяти в момент
+нажатия "Переименовать" и ищутся в скане нормированной корреляцией (4 поворота, ранний стоп).
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
 
@@ -42,17 +42,12 @@ DASH = "\u2013"
 SCAN_SKIP = {"desktop.ini", "thumbs.db", ".ds_store"}
 FLAG = "_ПРОВЕРИТЬ"
 
-# --- параметры сверки сканов (вариант А) ---
-VERIFY_CACHE = "verify_cache"
-V_T_ACCEPT = 0.60   # порог "совпало"
-V_T_MARGIN = 0.08   # допустимый отрыв лучшего кандидата от ожидаемого
-V_T_FLOOR = 0.35    # ниже — скан нечитаем, сразу флаг
-V_ZONE1 = (0.035, 0.505, 0.215, 0.345)   # строка "Код KKS: ..." (доли страницы)
-V_ZONE2 = (0.035, 0.505, 0.660, 0.900)   # таблица 1: шапка + первая строка
-V_PAD1 = (0.020, 0.520, 0.185, 0.375)    # поисковое окно зоны 1
-V_PAD2 = (0.020, 0.520, 0.640, 0.920)    # поисковое окно зоны 2
-V_ETALON_DPI = 104
-V_ANGLES = (0.0, -1.5, 1.5)
+# --- параметры сверки сканов (без OCR, без файлов на диске) ---
+V_SCAN_W = 1200                       # ширина приведения скана, px
+V_DPI = V_SCAN_W / (297.0 / 25.4)     # эквивалентный DPI этикетки (альбомный A4)
+V_BAND1 = (0.03, 0.51, 0.24, 0.38)    # полоса поиска KKS (доли страницы)
+V_BAND2 = (0.03, 0.51, 0.70, 0.86)    # полоса поиска таблицы 1
+V_T_ACCEPT = 0.50                     # порог "совпало" (минимум по двум зонам)
 
 # =============================================================================
 #  СПРАВОЧНИК ИЗ 4.pdf
@@ -96,14 +91,6 @@ _CYR2LAT = str.maketrans("ЕАМСОРТХКВНУІЅЈЁ", "EAMCOPTXKBHUISJE")
 def norm_type(s: str) -> str:
     s = (s or "").strip().upper().translate(_CYR2LAT)
     s = s.replace("–", "-").replace("—", "-").replace("‑", "-")
-    s = re.sub(r"\s+", "", s)
-    return s
-
-
-def norm_verify(s: str) -> str:
-    s = (s or "").upper().translate(_CYR2LAT)
-    s = s.replace("–", "-").replace("—", "-").replace("‑", "-")
-    s = s.replace("_", "-").replace("~", "-")
     s = re.sub(r"\s+", "", s)
     return s
 
@@ -1122,7 +1109,10 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
             progress(i)
     c.save()
 # =============================================================================
-#  СВЕРКА СКАНОВ (вариант А: корреляция с эталоном; OCR PP-OCRv6 — резерв)
+#  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
+#  Эталоны = плотные изображения двух печатных строк (подчёркнутый KKS и обозначение
+#  из таблицы 1), отрендеренные в памяти тем же шрифтом/кеглем, что и на этикетке.
+#  Поиск в скане: 4 поворота, две полосы, нормированная корреляция, ранний стоп.
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1134,213 +1124,98 @@ def _imread_gray(path):
     return img
 
 
-def _imwrite_gray(path, arr):
-    import cv2
-    ok, buf = cv2.imencode(".png", arr)
-    if ok:
-        buf.tofile(path)
-    return ok
-
-
-def dhash(arr):
-    import cv2
-    small = cv2.resize(arr, (9, 8), interpolation=cv2.INTER_AREA)
-    bits = (small[:, 1:] > small[:, :-1]).flatten()
-    v = 0
-    for b in bits:
-        v = (v << 1) | int(b)
-    return v
-
-
-def _popcount(x):
-    return bin(x).count("1")
-
-
-def _band(arr, pad):
-    h, w = arr.shape
-    return arr[int(h * pad[2]):int(h * pad[3]), int(w * pad[0]):int(w * pad[1])]
-
-
-def _rot(img, ang):
-    import cv2
-    h, w = img.shape
-    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, 1.0)
-    return cv2.warpAffine(img, m, (w, h), borderValue=255)
-
-
-def scan_gray(path, width):
-    """Серый массив скана шириной width px; возврат (arr, был_поворот_90)."""
-    import cv2
+def _load_gray_native(path):
+    """Серый массив скана в исходной ориентации (PDF — первая страница)."""
     import numpy as np
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
         import fitz
         doc = fitz.open(path)
         page = doc[0]
-        dpi = width / (page.rect.width / 72.0)
+        dpi = 1600.0 / (page.rect.width / 72.0)
         pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
         arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
         doc.close()
-    else:
-        img = _imread_gray(path)
-        h, w = img.shape
-        arr = cv2.resize(img, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA)
-    rot = False
-    if arr.shape[0] > arr.shape[1]:
-        arr = np.ascontiguousarray(np.rot90(arr, 1))
-        rot = True
-    return arr, rot
+        return arr
+    return _imread_gray(path)
 
 
-_OCR = []
-
-
-def get_ocr():
-    """RapidOCR v3 (PP-OCRv6 по умолчанию); fallback — старый rapidocr_onnxruntime."""
-    if not _OCR:
-        try:
-            from rapidocr import RapidOCR
-        except Exception:
-            from rapidocr_onnxruntime import RapidOCR
-        _OCR.append(RapidOCR())
-    return _OCR[0]
-
-
-def _ocr_texts(res):
-    if res is None:
-        return []
-    if hasattr(res, "txts"):
-        return [t for t in (res.txts or [])]
-    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], list):
-        return [r[1] for r in res[0] if isinstance(r, (list, tuple)) and len(r) > 1]
-    if isinstance(res, list):
-        return [r[1] for r in res if isinstance(r, (list, tuple)) and len(r) > 1]
-    return []
-
-
-def ocr_confirms(arr_hi, rec):
-    """Резерв: OCR двух зон (PP-OCRv6). True/False — подтверждено; None — OCR недоступен."""
-    try:
-        eng = get_ocr()
-    except Exception:
-        return None
-    texts = []
-    for zone in (V_ZONE1, V_ZONE2):
-        crop = _band(arr_hi, zone)
-        try:
-            texts += _ocr_texts(eng(crop))
-        except Exception:
-            return None
-    blob = norm_verify(" ".join(texts))
-    k, t = norm_verify(rec["kks"]), norm_verify(rec["tail"])
-    return bool(k and t and k in blob and t in blob)
-
-
-def latest_cache(lang):
-    base = os.path.join(app_dir(), VERIFY_CACHE)
-    if not os.path.isdir(base):
-        return None
-    dirs = [d for d in os.listdir(base)
-            if d.startswith(lang + "_") and os.path.isdir(os.path.join(base, d))]
-    if not dirs:
-        return None
-    return os.path.join(base, sorted(dirs)[-1])
-
-
-def build_verify_cache(records, man, lang, numbers):
-    """Эталоны двух зон извлекаются из сгенерированного PDF (точное соответствие печати)."""
+def _render_tight(text, fs, align):
+    """Плотный эталон строки: рендер в памяти -> серое изображение, обрезанное по контенту."""
     import fitz
     import numpy as np
+    st = ParagraphStyle("t", fontName=FONT, fontSize=fs, leading=fs * 1.25, alignment=align)
+    p = Paragraph(text, st)
+    w, h = p.wrap(10000, 10000)
     buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=landscape(A4))
-    for i, rec in enumerate(records):
-        fs = choose_label_fs(rec, man, lang, numbers[i])
-        render_label(c, rec, man, lang, numbers[i], fs=fs, dry=False)
-        c.showPage()
+    c = canvas.Canvas(buf, pagesize=(w + 6, h + 6))
+    p.drawOn(c, 3, 3)
     c.save()
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    cache_dir = os.path.join(app_dir(), VERIFY_CACHE, f"{lang}_{stamp}")
-    os.makedirs(cache_dir, exist_ok=True)
     doc = fitz.open("pdf", buf.getvalue())
-    items = []
-    for i, page in enumerate(doc):
-        pix = page.get_pixmap(dpi=V_ETALON_DPI, colorspace=fitz.csGRAY)
-        arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
-        for zn, zone in (("z1", V_ZONE1), ("z2", V_ZONE2)):
-            _imwrite_gray(os.path.join(cache_dir, f"{i:04d}_{zn}.png"), _band(arr, zone))
-        rec = records[i]
-        items.append({"idx": i, "row": rec["row"], "kks": rec["kks"], "tail": rec["tail"]})
+    pix = doc[0].get_pixmap(dpi=V_DPI, colorspace=fitz.csGRAY)
+    arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
     doc.close()
-    with open(os.path.join(cache_dir, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"lang": lang, "dpi": V_ETALON_DPI, "items": items}, f, ensure_ascii=False)
-    return cache_dir
+    mask = arr < 240
+    if not mask.any():
+        return arr
+    ys, xs = np.where(mask)
+    y0, y1 = max(int(ys.min()) - 2, 0), min(int(ys.max()) + 3, arr.shape[0])
+    x0, x1 = max(int(xs.min()) - 2, 0), min(int(xs.max()) + 3, arr.shape[1])
+    return arr[y0:y1, x0:x1]
 
 
-class VerifyDB:
-    def __init__(self, cache_dir):
-        self.dir = cache_dir
-        with open(os.path.join(cache_dir, "manifest.json"), encoding="utf-8") as f:
-            man = json.load(f)
-        self.items = man["items"]
-        self.tmpl, self.hashes = {}, []
-        for it in self.items:
-            i = it["idx"]
-            t1 = _imread_gray(os.path.join(cache_dir, f"{i:04d}_z1.png"))
-            t2 = _imread_gray(os.path.join(cache_dir, f"{i:04d}_z2.png"))
-            self.tmpl[i] = (t1, t2)
-            self.hashes.append((dhash(t1), dhash(t2), i))
-
-    def candidates(self, q1, q2, k=6):
-        d = sorted(self.hashes, key=lambda t: _popcount(t[0] ^ q1) + _popcount(t[1] ^ q2))
-        return [t[2] for t in d[:k]]
-
-    def score(self, idx, gray, angles):
-        import cv2
-        h, w = gray.shape
-        vals = []
-        for zn, pad in ((0, V_PAD1), (1, V_PAD2)):
-            band = _band(gray, pad)
-            tmpl = self.tmpl[idx][zn]
-            bs = cv2.resize(band, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-            ts = cv2.resize(tmpl, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-            best = 0.0
-            for ang in angles:
-                b = bs if ang == 0 else _rot(bs, ang)
-                if ts.shape[0] >= b.shape[0] or ts.shape[1] >= b.shape[1]:
-                    continue
-                r = cv2.matchTemplate(b, ts, cv2.TM_CCOEFF_NORMED)
-                _, mx, _, _ = cv2.minMaxLoc(r)
-                best = max(best, mx)
-            vals.append(best)
-        return sum(vals) / len(vals) if vals else 0.0
-
-
-def verify_scan(db, path, rec_exp, idx_exp):
-    """Возврат (ok, score, best_idx, best_score, ocr_used)."""
+def build_templates(rec, man):
+    """Эталоны (kks, tail) для кеглей RU/EN; кегли обычно совпадают — дубли убираются."""
     import cv2
-    arr_hi, rot = scan_gray(path, 2200)
-    arr = cv2.resize(arr_hi, (1200, max(1, int(arr_hi.shape[0] * 1200 / 2200))),
-                     interpolation=cv2.INTER_AREA)
-    angles = list(V_ANGLES) + ([180.0, 178.5, 181.5] if rot else [])
-    q1, q2 = dhash(_band(arr, V_PAD1)), dhash(_band(arr, V_PAD2))
-    cands = db.candidates(q1, q2, 6)
-    s_exp = db.score(idx_exp, arr, angles) if idx_exp in db.tmpl else 0.0
-    best_i, s_best = idx_exp, s_exp
-    for cidx in cands:
-        sc = db.score(cidx, arr, angles)
-        if sc > s_best:
-            best_i, s_best = cidx, sc
-    ocr_used = False
-    if s_exp >= V_T_ACCEPT and s_exp >= s_best - V_T_MARGIN:
-        return True, s_exp, best_i, s_best, ocr_used
-    if V_T_FLOOR <= s_exp < V_T_ACCEPT or (s_best >= V_T_ACCEPT and s_exp >= s_best - 0.25):
-        res = ocr_confirms(arr_hi, rec_exp)
-        ocr_used = True
-        if res is True:
-            return True, s_exp, best_i, s_best, ocr_used
-        if res is None:
-            return False, s_exp, best_i, s_best, ocr_used
-    return False, s_exp, best_i, s_best, ocr_used
+    temps, seen = [], set()
+    for lang in ("ru", "en"):
+        fs = choose_label_fs(rec, man, lang, 1)
+        if fs in seen:
+            continue
+        seen.add(fs)
+        t1 = _render_tight(f'<u>{NB*4}{esc(rec["kks"])}{NB*4}</u>', fs, TA_CENTER)
+        t2 = _render_tight(esc(rec["tail"]), fs, TA_LEFT)
+        temps.append((
+            cv2.resize(t1, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA),
+            cv2.resize(t2, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA),
+        ))
+    return temps
+
+
+def verify_scan(path, rec, man):
+    """Возврат (ok, score, [s_kks, s_tail], поворот). Ничего на диск не пишется."""
+    import cv2
+    import numpy as np
+    native = _load_gray_native(path)
+    temps = build_templates(rec, man)
+    h, w = native.shape
+    rots = (0, 2) if w >= h else (1, 3)
+    best_s, best_pair, best_k = 0.0, [0.0, 0.0], rots[0]
+    for k in rots:
+        a = native if k == 0 else np.ascontiguousarray(np.rot90(native, k))
+        ah, aw = a.shape
+        g = cv2.resize(a, (V_SCAN_W, max(1, int(ah * V_SCAN_W / aw))), interpolation=cv2.INTER_AREA)
+        g2 = cv2.resize(g, (g.shape[1] // 2, g.shape[0] // 2), interpolation=cv2.INTER_AREA)
+        bh, bw = g2.shape
+        pair = []
+        for band_rat, zi in ((V_BAND1, 0), (V_BAND2, 1)):
+            band = g2[int(bh * band_rat[2]):int(bh * band_rat[3]),
+                      int(bw * band_rat[0]):int(bw * band_rat[1])]
+            bs = 0.0
+            for t1, t2 in temps:
+                t = t1 if zi == 0 else t2
+                if t.shape[0] >= band.shape[0] or t.shape[1] >= band.shape[1]:
+                    continue
+                r = cv2.matchTemplate(band, t, cv2.TM_CCOEFF_NORMED)
+                _, mx, _, _ = cv2.minMaxLoc(r)
+                bs = max(bs, mx)
+            pair.append(bs)
+        s = min(pair) if pair else 0.0
+        if s > best_s:
+            best_s, best_pair, best_k = s, pair, k
+        if best_s >= V_T_ACCEPT:
+            break
+    return best_s >= V_T_ACCEPT, best_s, best_pair, best_k
 
 
 # =============================================================================
@@ -1357,15 +1232,14 @@ FIELDS = [
     ("contract", "Договор № … от …", "ЭП-100/24 от 30.05.2024", 46),
 ]
 SETTINGS_FILE = "elox_labels_settings.json"
-LANG_NAMES = {"ru": "Русский", "en": "Английский"}
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("960x860")
-        self.minsize(920, 820)
+        self.geometry("960x820")
+        self.minsize(920, 780)
         self.records, self.xls_path = [], None
         self.scan_folder = None
         self.vars = {}
@@ -1420,9 +1294,6 @@ class App(tk.Tk):
         ttk.Label(f_opt2, text="ПСИ-1483/26- № (начало нумерации):").pack(side="left")
         self.psi_start = tk.StringVar(value="013")
         ttk.Entry(f_opt2, textvariable=self.psi_start, width=8).pack(side="left", padx=6)
-        self.make_etalons = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f_opt2, text="Подготовить эталоны для сверки (при генерации этикеток)",
-                        variable=self.make_etalons).pack(side="left", padx=(24, 0))
 
         f_btn = ttk.Frame(self)
         f_btn.pack(fill="x", padx=10, pady=6)
@@ -1451,11 +1322,6 @@ class App(tk.Tk):
         self.verify_on = tk.BooleanVar(value=True)
         ttk.Checkbutton(r2, text="Сверить после переименования",
                         variable=self.verify_on).pack(side="left", padx=(14, 0))
-        ttk.Label(r2, text="язык сканов:").pack(side="left", padx=(14, 2))
-        self.scan_lang_var = tk.StringVar(value="ru")
-        cb = ttk.Combobox(r2, textvariable=self.scan_lang_var, state="readonly", width=10,
-                          values=["ru", "en"])
-        cb.pack(side="left")
         self.lbl_scan_info = ttk.Label(r2, text="", foreground="#0a6")
         self.lbl_scan_info.pack(side="left", padx=10)
 
@@ -1518,10 +1384,7 @@ class App(tk.Tk):
     def _refresh_scan_info(self):
         txt = ""
         if self.scan_folder and os.path.isdir(self.scan_folder):
-            n = len(scan_files(self.scan_folder))
-            txt = f"файлов: {n}; строк .xls: {len(self.records)}"
-            c = latest_cache(self.scan_lang_var.get())
-            txt += f"; эталоны: {os.path.basename(c) if c else 'нет'}"
+            txt = f"файлов: {len(scan_files(self.scan_folder))}; строк .xls: {len(self.records)}"
         self.lbl_scan_info.config(text=txt)
 
     def manual(self):
@@ -1535,7 +1398,7 @@ class App(tk.Tk):
         m["psi_start"] = int(digits)
         return m
 
-    # ---------------- генерация ----------------
+    # ---------------- генерация (без создания эталонов и без файлов на диске) ----------------
     def generate(self, lang, kind):
         if not self.records:
             messagebox.showwarning("Нет данных", "Сначала загрузите .xls файл.")
@@ -1603,13 +1466,6 @@ class App(tk.Tk):
                     else:
                         make_psi_pdf(path, payload, man, lang, progress=prog)
                     done += len(payload)
-                if kind == "label" and self.make_etalons.get():
-                    t0 = datetime.datetime.now()
-                    cache = build_verify_cache(ordered, man, lang, nums)
-                    dt = (datetime.datetime.now() - t0).total_seconds()
-                    self.after(0, lambda c=cache, s=dt: (
-                        self.say(f"Эталоны для сверки: {c} ({s:.0f} с)"),
-                        self.after(0, self._refresh_scan_info)))
                 self.after(0, lambda: self._done(targets))
             except Exception as e:
                 tb = traceback.format_exc()
@@ -1633,28 +1489,14 @@ class App(tk.Tk):
             messagebox.showerror("Несоответствие количества", msg)
             self.say("⚠ " + msg.replace("\n", "; "))
             return
-        db, cache = None, None
         verify = self.verify_on.get()
-        lang = self.scan_lang_var.get()
-        if verify:
-            cache = latest_cache(lang)
-            if not cache:
-                messagebox.showerror("Нет эталонов",
-                                     "Эталоны для сверки не найдены.\nСгенерируйте этикетки с галочкой "
-                                     "«Подготовить эталоны для сверки» или снимите галочку «Сверить после переименования».")
-                return
-            try:
-                db = VerifyDB(cache)
-            except Exception as e:
-                messagebox.showerror("Ошибка эталонов", str(e))
-                return
-            if len(db.items) != len(ordered):
-                messagebox.showerror("Ошибка эталонов",
-                                     f"Эталоны ({len(db.items)}) не соответствуют числу строк ({len(ordered)}). "
-                                     "Перегенерируйте эталоны.")
-                return
+        try:
+            man = self.manual()
+        except ValueError as e:
+            messagebox.showwarning("Проверьте поля", str(e))
+            return
         mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
-        vtxt = f"\nСверка: включена, эталоны {os.path.basename(cache)}, язык {LANG_NAMES[lang]}." if verify else "\nСверка: выключена."
+        vtxt = "\nСверка: включена (эталоны строятся в памяти при запуске)." if verify else "\nСверка: выключена."
         if not messagebox.askyesno(
                 "Переименование",
                 f"Порядок файлов: по дате создания, {mode}.{vtxt}\n"
@@ -1664,15 +1506,14 @@ class App(tk.Tk):
         self.pb.configure(value=0, maximum=len(files))
 
         def work():
-            import os as _os
             plan, flagged = [], []
             try:
                 for i, (p, rec) in enumerate(zip(files, ordered)):
                     ok, note = True, ""
-                    if db:
+                    if verify:
                         try:
-                            ok, s_exp, b_i, s_best, ocr_used = verify_scan(db, p, rec, i)
-                            note = f"оценка {s_exp:.2f}" + (f" (лучшая {s_best:.2f}, строка {db.items[b_i]['row']})" if b_i != i else "") + (" +OCR" if ocr_used else "")
+                            ok, s, pair, k = verify_scan(p, rec, man)
+                            note = f"оценки KKS {pair[0]:.2f} / обозн. {pair[1]:.2f}, поворот {k*90}°"
                         except Exception as e:
                             ok, note = False, f"ошибка сверки: {e}"
                     if not ok:
@@ -1690,13 +1531,13 @@ class App(tk.Tk):
                     final.append((p, name + os.path.splitext(p)[1], note))
                 tmp = []
                 for i, (p, _, _) in enumerate(final):
-                    t = _os.path.join(_os.path.dirname(p), f"__rename_tmp_{i:04d}__{os.path.splitext(p)[1]}")
-                    _os.replace(p, t)
+                    t = os.path.join(os.path.dirname(p), f"__rename_tmp_{i:04d}__{os.path.splitext(p)[1]}")
+                    os.replace(p, t)
                     tmp.append(t)
                 done_names = []
                 for t, (p, nm, note) in zip(tmp, final):
-                    dst = _os.path.join(_os.path.dirname(t), nm)
-                    _os.replace(t, dst)
+                    dst = os.path.join(os.path.dirname(t), nm)
+                    os.replace(t, dst)
                     done_names.append((os.path.basename(p), nm, note))
                 self.after(0, lambda: self._rename_done(done_names, flagged))
             except Exception as e:
@@ -1760,8 +1601,6 @@ class App(tk.Tk):
         data["sort_by_code"] = self.sort_by_code.get()
         data["psi_start"] = self.psi_start.get()
         data["verify_on"] = self.verify_on.get()
-        data["scan_lang"] = self.scan_lang_var.get()
-        data["make_etalons"] = self.make_etalons.get()
         try:
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1781,8 +1620,6 @@ class App(tk.Tk):
             self.sort_by_code.set(bool(data.get("sort_by_code", True)))
             self.psi_start.set(str(data.get("psi_start", "013")))
             self.verify_on.set(bool(data.get("verify_on", True)))
-            self.scan_lang_var.set(data.get("scan_lang", "ru"))
-            self.make_etalons.set(bool(data.get("make_etalons", True)))
         except Exception:
             pass
 
