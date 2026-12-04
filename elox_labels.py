@@ -5,9 +5,8 @@
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип вшивается в exe через --add-data "logo.png;.".
 Переименование отсканированных этикеток + сверка без OCR и без файлов на диске:
-грубое позиционирование зон, точная корреляция (~171 dpi) как гейт поиска и
-ПОСИМВОЛЬНЫЙ контроль с локальным допоиском ±V_CHAR_MARGIN px (подчёркивание и
-линии удаляются перед сегментацией). Самотест конвейера на синтетическом скане.
+грубое позиционирование зон, целостная корреляция (~171 dpi) как гейт, посимвольный
+контроль по размытым изображениям символов с доводкой масштаба/перекоса (V_REFINE).
 Скан = этикетка, повёрнутая на 90° против часовой: восстановление k=3 первым.
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
@@ -51,13 +50,15 @@ V_DPI_FINE = V_SCAN_W_FINE / (297.0 / 25.4)
 V_BAND1 = (0.03, 0.51, 0.24, 0.32)             # только строка "Код KKS: ..."
 V_BAND2 = (0.03, 0.51, 0.72, 0.88)             # таблица 1: шапка + первая строка данных
 V_T_HOL = 0.45                                 # гейт: строка найдена (целостная корреляция)
-V_T_ACCEPT = 0.60                              # порог принятия по целостной оценке
-V_CHAR_T = 0.45                                # порог "символ совпал" (NCC по бинарным)
+V_CHAR_T = 0.55                                # порог "символ совпал" (NCC по размытым)
 V_CHAR_MARGIN = 5                              # локальный допоиск символа, px
 V_CHAR_MISS = 0                                # допустимое число несовпавших символов в зоне
 V_WIN = 14                                     # окно точного поиска вокруг пика, px
 V_PEAKS = 6                                    # кандидатов-пиков на грубом этапе
 V_NMS = 20                                     # мин. расстояние между пиками, px (грубый масштаб)
+# доводка трансформации на символьном этапе: (добавка масштаба, добавка перекоса)
+V_REFINE = [(0.0, 0.0), (-0.01, 0.0), (0.01, 0.0), (0.0, -0.5), (0.0, 0.5),
+            (-0.01, -0.5), (0.01, 0.5)]
 # кандидаты трансформации эталона: (масштаб, перекос в градусах); обычный случай первый
 V_PARAMS = [(1.0, 0.0), (1.0, 1.0), (1.0, -1.0), (0.98, 0.0), (1.02, 0.0),
             (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0)]
@@ -1127,12 +1128,14 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
 # =============================================================================
 #  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
 #  1) Грубо (1000 px): топ-V_PEAKS пиков корреляции с NMS — положение зон.
-#  2) Точно (2000 px, ~171 dpi): окно ±V_WIN px, трансформации (масштаб 0.94–1.06,
-#     перекос ±2°); целостная NCC — гейт поиска V_T_HOL.
-#  3) Посимвольный контроль: эталон сегментируется на боксы символов ПОСЛЕ удаления
-#     подчёркивания/линий; каждый символ ищется в скане локально (окно ±V_CHAR_MARGIN)
-#     корреляцией по бинарным изображениям — это поглощает остаточный дрейф
-#     масштаба/перекоса и различает разные записи (разные символы => низкая NCC).
+#  2) Точно (2000 px, ~171 dpi): окно ±V_WIN px, трансформации V_PARAMS;
+#     целостная NCC — гейт V_T_HOL и выбор кандидатов.
+#  3) Посимвольный контроль по РАЗМЫТЫМ изображениям (Гаусс σ=1.2): устойчив к
+#     толщине штриха и шуму скана; порог V_CHAR_T=0.55.
+#  4) Доводка трансформации V_REFINE (масштаб ±0.01, перекос ±0.5°) и перебор топ-3
+#     кандидатов целостного этапа: принимается комбинация с минимальным числом
+#     несовпавших символов; зачёт только при 0 несовпадений в обеих зонах.
+#  В журнал пишутся индексы несовпавших символов — диагностика без гаданий.
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1275,25 +1278,16 @@ def _bin_otsu(arr):
     return b                                   # чернила = 255
 
 
-def _bin_tpl(arr):
-    import numpy as np
-    return ((arr < 128).astype(np.uint8)) * 255
+def _blur(img):
+    import cv2
+    return cv2.GaussianBlur(img, (0, 0), 1.2)
 
 
-def _kill_rows(bin_img, frac):
-    """Обнуляет строки с почти сплошными чернилами (подчёркивание, линии таблиц)."""
+def _kill_masks(bin_img):
+    """Строки/столбцы со сплошными чернилами: подчёркивание, линии таблиц."""
     rowf = (bin_img > 0).mean(axis=1)
-    out = bin_img.copy()
-    out[rowf > frac] = 0
-    return out
-
-
-def _kill_cols(bin_img, frac):
-    """Обнуляет столбцы с почти сплошными чернилами (вертикальные линии)."""
     colf = (bin_img > 0).mean(axis=0)
-    out = bin_img.copy()
-    out[:, colf > frac] = 0
-    return out
+    return rowf > 0.7, colf > 0.8
 
 
 def _char_boxes(bin_img, min_w=2):
@@ -1316,45 +1310,51 @@ def _char_boxes(bin_img, min_w=2):
     return boxes
 
 
-def _char_score(band_bin, t_ch, cx, cy, margin):
-    """Локальный допоиск символа: лучшая NCC в окне ±margin вокруг ожидаемой позиции."""
+def _char_mismatch_gray(band_gray, tpl_gray, loc):
+    """Посимвольное сравнение по размытым изображениям.
+    Возврат (несовпало, проверено, [индексы несовпавших])."""
     import cv2
-    h, w = t_ch.shape
-    y0, x0 = max(cy - margin, 0), max(cx - margin, 0)
-    y1 = min(cy + h + margin, band_bin.shape[0])
-    x1 = min(cx + w + margin, band_bin.shape[1])
-    win = band_bin[y0:y1, x0:x1]
-    if win.shape[0] <= h or win.shape[1] <= w:
-        return 0.0
-    win = _kill_cols(_kill_rows(win, 0.7), 0.8)
-    r = cv2.matchTemplate(win, t_ch, cv2.TM_CCOEFF_NORMED)
-    _, mx, _, _ = cv2.minMaxLoc(r)
-    return float(mx)
-
-
-def _char_mismatch(band_bin, tpl_bin, loc):
-    """Сколько символов эталона не нашли подтверждения в скане (NCC < V_CHAR_T).
-    tpl_bin должен быть уже очищен от подчёркивания/линий."""
-    lx, ly = loc
-    mism = tested = 0
-    for (bx0, bx1, by0, by1) in _char_boxes(tpl_bin):
-        t_ch = tpl_bin[by0:by1, bx0:bx1]
+    import numpy as np
+    tpl_bin = ((tpl_gray < 128).astype(np.uint8)) * 255
+    rk, ck = _kill_masks(tpl_bin)
+    tpl_k = tpl_gray.copy()
+    tpl_k[rk, :] = 255
+    tpl_k[:, ck] = 255
+    tpl_bin_k = ((tpl_k < 128).astype(np.uint8)) * 255
+    band_bin = _bin_otsu(band_gray)
+    rk2, ck2 = _kill_masks(band_bin)
+    band_k = band_gray.copy()
+    band_k[rk2, :] = 255
+    band_k[:, ck2] = 255
+    mism, tested, idxs = 0, 0, []
+    for bi, (bx0, bx1, by0, by1) in enumerate(_char_boxes(tpl_bin_k)):
+        t_ch = _blur(tpl_k[by0:by1, bx0:bx1])
         tested += 1
-        sc = _char_score(band_bin, t_ch, lx + bx0, ly + by0, V_CHAR_MARGIN)
+        m = V_CHAR_MARGIN
+        y0, x0 = max(loc[1] + by0 - m, 0), max(loc[0] + bx0 - m, 0)
+        y1 = min(loc[1] + by1 + m, band_k.shape[0])
+        x1 = min(loc[0] + bx1 + m, band_k.shape[1])
+        win = band_k[y0:y1, x0:x1]
+        sc = 0.0
+        if win.shape[0] > t_ch.shape[0] and win.shape[1] > t_ch.shape[1]:
+            r = cv2.matchTemplate(_blur(win), t_ch, cv2.TM_CCOEFF_NORMED)
+            _, mx, _, _ = cv2.minMaxLoc(r)
+            sc = float(mx)
         if sc < V_CHAR_T:
             mism += 1
-    return mism, tested
+            idxs.append(bi)
+    return mism, tested, idxs
 
 
 def verify_array(native_f, rec, man):
-    """Возврат (ok, hol, [s1, s2], поворот_k, перекос, масштаб, [(mism,tested) x2])."""
+    """Возврат (ok, hol, [s1, s2], поворот_k, перекос, масштаб, [(mism,tested) x2], [idx x2])."""
     import cv2
     import numpy as np
     temps = build_templates(rec, man)
     h, w = native_f.shape
     rots = V_ROT_LAND if w >= h else V_ROT_PORT
     scale_fc = V_SCAN_W_FINE / float(V_SCAN_W_COARSE)
-    best = None
+    best_res = None                            # (tot_mism, -hol, result)
     for k in rots:
         a0 = native_f if k == 0 else np.ascontiguousarray(np.rot90(native_f, k))
         ah, aw = a0.shape
@@ -1409,19 +1409,25 @@ def verify_array(native_f, rec, man):
         for hol, s, ang, zinfo in cands[:3]:
             if hol < V_T_HOL:
                 break
-            mm = []
-            for zi, (bf, (m, loc, tf)) in enumerate(zinfo):
-                band_bin = _bin_otsu(bf)
-                tpl_bin = _kill_rows(_bin_tpl(tf), 0.75)   # убираем подчёркивание/линии
-                mm.append(_char_mismatch(band_bin, tpl_bin, loc))
-            res = (hol, [zinfo[0][1][0], zinfo[1][1][0]], k, ang, s, mm)
-            if mm[0][0] <= V_CHAR_MISS and mm[1][0] <= V_CHAR_MISS:
-                return True, res[0], res[1], res[2], res[3], res[4], res[5]
-            if best is None or hol > best[0]:
-                best = res
-    if best is None:
-        return False, 0.0, [0.0, 0.0], rots[0], 0.0, 1.0, [(0, 0), (0, 0)]
-    return False, best[0], best[1], best[2], best[3], best[4], best[5]
+            for (ds, da) in V_REFINE:
+                mm, idxs_all = [], []
+                for zi, (bf, (m, loc, tf)) in enumerate(zinfo):
+                    base_t = temps[0][0] if zi == 0 else temps[0][2]
+                    tf2 = _tpl_transform(base_t, s + ds, ang + da)
+                    mism, tested, idxs = _char_mismatch_gray(bf, tf2, loc)
+                    mm.append((mism, tested))
+                    idxs_all.append(idxs)
+                tot = mm[0][0] + mm[1][0]
+                res = (hol, [zinfo[0][1][0], zinfo[1][1][0]], k, ang + da, s + ds, mm, idxs_all)
+                key = (tot, -hol)
+                if tot <= V_CHAR_MISS:
+                    return True, res[0], res[1], res[2], res[3], res[4], res[5], res[6]
+                if best_res is None or key < best_res[0]:
+                    best_res = (key, res)
+    if best_res is not None:
+        r = best_res[1]
+        return False, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
+    return False, 0.0, [0.0, 0.0], rots[0], 0.0, 1.0, [(0, 0), (0, 0)], [[], []]
 
 
 def verify_scan(path, rec, man):
@@ -1777,10 +1783,12 @@ class App(tk.Tk):
                     ok, note = True, ""
                     if verify:
                         try:
-                            ok, s, pair, k, ang, sc, mm = verify_scan(p, rec, man)
+                            ok, s, pair, k, ang, sc, mm, idxs = verify_scan(p, rec, man)
                             note = (f"оценки {pair[0]:.2f}/{pair[1]:.2f}, "
-                                    f"несовп. симв. {mm[0][0]}/{mm[0][1]} и {mm[1][0]}/{mm[1][1]}, "
-                                    f"поворот {k*90}°, перекос {ang:g}°, масштаб {sc:.2f}")
+                                    f"несовп. симв. {mm[0][0]}/{mm[0][1]} и {mm[1][0]}/{mm[1][1]}")
+                            if idxs[0] or idxs[1]:
+                                note += f" (позиции {idxs[0]} / {idxs[1]})"
+                            note += f", поворот {k*90}°, перекос {ang:g}°, масштаб {sc:.2f}"
                         except Exception as e:
                             ok, note = False, f"ошибка сверки: {e}"
                             if first_tb[0] is None:
@@ -1820,8 +1828,8 @@ class App(tk.Tk):
         self.pb.configure(value=0)
         msg = ("Самотест конвейера сверки провален (оценки "
                f"{st[2][0]:.2f}/{st[2][1]:.2f}, несовп. символов {st[6][0][0]}/{st[6][0][1]} и "
-               f"{st[6][1][0]}/{st[6][1][1]}). Переименование прервано, файлы не тронуты. "
-               "Скопируйте журнал и пришлите его для диагностики.")
+               f"{st[6][1][0]}/{st[6][1][1]}, позиции {st[7][0]}/{st[7][1]}). "
+               "Переименование прервано, файлы не тронуты. Скопируйте журнал и пришлите его.")
         self.say("⚠ " + msg)
         messagebox.showerror("Самотест сверки", msg)
 
