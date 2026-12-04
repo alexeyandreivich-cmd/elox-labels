@@ -4,11 +4,10 @@
 Справочник типов и кодов — из файла 4.pdf. Макеты: этикетка (альбомный, 2 колонки),
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип вшивается в exe через --add-data "logo.png;.".
-Переименование отсканированных этикеток + быстрая сверка без OCR и без файлов на диске:
-эталоны (подчёркнутый KKS и обозначение из таблицы 1) рендерятся в памяти в момент
-нажатия "Переименовать" и ищутся в скане нормированной корреляцией.
+Переименование отсканированных этикеток + сверка без OCR и без файлов на диске:
+грубая локализация зон на низком разрешении + точная оценка корреляцией на ~171 dpi
+в окне ±12 px (формы символов разрешены, подмена сканов обнаруживается).
 Скан = этикетка, повёрнутая на 90° против часовой: восстановление k=3 первым.
-Учтены перекос ±2°, масштаб 0.96–1.04, ранний стоп перебора.
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
 
@@ -45,11 +44,13 @@ SCAN_SKIP = {"desktop.ini", "thumbs.db", ".ds_store"}
 FLAG = "_ПРОВЕРИТЬ"
 
 # --- параметры сверки сканов (без OCR, без файлов на диске) ---
-V_SCAN_W = 1200                       # ширина приведения скана, px
-V_DPI = V_SCAN_W / (297.0 / 25.4)     # эквивалентный DPI этикетки (альбомный A4)
-V_BAND1 = (0.03, 0.51, 0.24, 0.38)    # полоса поиска KKS (доли страницы)
-V_BAND2 = (0.03, 0.51, 0.70, 0.86)    # полоса поиска таблицы 1
-V_T_ACCEPT = 0.50                     # порог "совпало" (минимум по двум зонам)
+V_SCAN_W_COARSE = 600                          # ширина для грубого поиска положения
+V_SCAN_W_FINE = 2000                           # ширина для точной оценки
+V_DPI_FINE = V_SCAN_W_FINE / (297.0 / 25.4)    # ≈171 dpi: формы символов разрешены
+V_BAND1 = (0.03, 0.51, 0.22, 0.40)             # полоса поиска KKS (доли страницы)
+V_BAND2 = (0.03, 0.51, 0.68, 0.88)             # полоса поиска таблицы 1
+V_T_ACCEPT = 0.60                              # порог "совпало" (минимум по двум зонам)
+V_WIN = 12                                     # окно точного поиска, px вокруг грубой позиции
 # кандидаты трансформации эталона: (масштаб, перекос в градусах); обычный случай первый
 V_PARAMS = [(1.0, 0.0), (1.0, 1.0), (1.0, -1.0), (0.98, 0.0), (1.02, 0.0),
             (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0)]
@@ -1118,12 +1119,11 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
     c.save()
 # =============================================================================
 #  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
-#  Эталоны = плотные изображения двух печатных строк (подчёркнутый KKS и обозначение
-#  из таблицы 1), отрендеренные в памяти тем же шрифтом/кеглем, что и на этикетке.
-#  Поиск: приоритетный поворот (скан = этикетка +90° против часовой), перекос ±2°,
-#  масштаб 0.96–1.04, нормированная корреляция, ранний стоп.
-#  ВАЖНО: PyMuPDF get_pixmap(dpi=…) требует ЦЕЛОЕ dpi (fz_pixmap_xres_set),
-#  поэтому везде используется дробный зум через matrix=fitz.Matrix(z, z).
+#  Этап 1 (грубый): ширина 600 px — только НАХОДИМ положение зон (дёшево).
+#  Этап 2 (точный): ширина 2000 px (~171 dpi), окно ±V_WIN px вокруг позиции —
+#  корреляция по разрешённым формам символов: свой текст ≈0.75–0.95, чужой ≈0.2–0.5.
+#  Именно низкое разрешение прежней версии сжимало все оценки в диапазон 0.5–0.7
+#  и не давало видеть подмену сканов.
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1135,8 +1135,9 @@ def _imread_gray(path):
     return img
 
 
-def _load_gray_native(path):
-    """Серый массив скана в исходной ориентации (PDF — первая страница)."""
+def _load_gray_native(path, width):
+    """Серый массив скана в исходной ориентации, приведённый к ширине width px."""
+    import cv2
     import numpy as np
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
@@ -1144,12 +1145,15 @@ def _load_gray_native(path):
         doc = fitz.open(path)
         page = doc[0]
         w_pt = page.rect.width or 1.0
-        z = 1600.0 / w_pt                      # дробный зум: только через matrix
+        z = width / w_pt                       # дробный зум: только через matrix
         pix = page.get_pixmap(matrix=fitz.Matrix(z, z), colorspace=fitz.csGRAY)
         arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
         doc.close()
-        return arr
-    return _imread_gray(path)
+    else:
+        img = _imread_gray(path)
+        h, w = img.shape
+        arr = cv2.resize(img, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA)
+    return arr
 
 
 def _crop_content(arr, pad=2):
@@ -1164,7 +1168,7 @@ def _crop_content(arr, pad=2):
 
 
 def _render_tight(text, fs, align):
-    """Плотный эталон строки: рендер в памяти -> серое изображение, обрезанное по контенту."""
+    """Плотный эталон строки на точном разрешении V_DPI_FINE, обрезанный по контенту."""
     import fitz
     import numpy as np
     st = ParagraphStyle("t", fontName=FONT, fontSize=fs, leading=fs * 1.25, alignment=align)
@@ -1175,7 +1179,7 @@ def _render_tight(text, fs, align):
     p.drawOn(c, 3, 3)
     c.save()
     doc = fitz.open("pdf", buf.getvalue())
-    z = V_DPI / 72.0                           # дробный зум: только через matrix
+    z = V_DPI_FINE / 72.0
     pix = doc[0].get_pixmap(matrix=fitz.Matrix(z, z), colorspace=fitz.csGRAY)
     arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
     doc.close()
@@ -1183,9 +1187,10 @@ def _render_tight(text, fs, align):
 
 
 def build_templates(rec, man):
-    """Эталоны (kks, tail) половинного разрешения для кеглей RU/EN."""
+    """Для кеглей RU/EN: (точный эталон, грубый эталон) по обеим зонам."""
     import cv2
     temps, seen = [], set()
+    k = V_SCAN_W_COARSE / float(V_SCAN_W_FINE)
     for lang in ("ru", "en"):
         fs = choose_label_fs(rec, man, lang, 1)
         if fs in seen:
@@ -1194,14 +1199,13 @@ def build_templates(rec, man):
         t1 = _render_tight(f'<u>{NB*4}{esc(rec["kks"])}{NB*4}</u>', fs, TA_CENTER)
         t2 = _render_tight(esc(rec["tail"]), fs, TA_LEFT)
         temps.append((
-            cv2.resize(t1, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA),
-            cv2.resize(t2, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA),
+            (t1, cv2.resize(t1, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)),
+            (t2, cv2.resize(t2, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)),
         ))
     return temps
 
 
 def _tpl_transform(t, s, a):
-    """Масштаб s и поворот a (градусы) маленького эталона + обрезка по контенту."""
     import cv2
     if s != 1.0:
         t = cv2.resize(t, None, fx=s, fy=s,
@@ -1224,41 +1228,66 @@ def _band(arr, pad):
 
 
 def _match(band, tpl):
+    """(оценка, позиция) или (0.0, None), если эталон не вмещается в полосу."""
     import cv2
     if tpl.shape[0] >= band.shape[0] or tpl.shape[1] >= band.shape[1]:
-        return 0.0
+        return 0.0, None
     r = cv2.matchTemplate(band, tpl, cv2.TM_CCOEFF_NORMED)
-    _, mx, _, _ = cv2.minMaxLoc(r)
-    return float(mx)
+    _, mx, _, loc = cv2.minMaxLoc(r)
+    return float(mx), loc
 
 
 def verify_scan(path, rec, man):
     """Возврат (ok, score, [s_kks, s_tail], поворот, перекос, масштаб). Ничего на диск не пишется."""
     import cv2
     import numpy as np
-    native = _load_gray_native(path)
+    native_f = _load_gray_native(path, V_SCAN_W_FINE)
     temps = build_templates(rec, man)
-    variants = []
-    for (s, a) in V_PARAMS:
-        vl = []
-        for t1, t2 in temps:
-            vl.append((_tpl_transform(t1, s, a), _tpl_transform(t2, s, a)))
-        variants.append(((s, a), vl))
-    h, w = native.shape
+    h, w = native_f.shape
     rots = V_ROT_LAND if w >= h else V_ROT_PORT
+    scale = V_SCAN_W_FINE / float(V_SCAN_W_COARSE)
     best = (0.0, [0.0, 0.0], rots[0], 0.0, 1.0)
     for k in rots:
-        a0 = native if k == 0 else np.ascontiguousarray(np.rot90(native, k))
-        ah, aw = a0.shape
-        g = cv2.resize(a0, (V_SCAN_W, max(1, int(ah * V_SCAN_W / aw))), interpolation=cv2.INTER_AREA)
-        g2 = cv2.resize(g, (g.shape[1] // 2, g.shape[0] // 2), interpolation=cv2.INTER_AREA)
-        band1 = _band(g2, V_BAND1)
-        band2 = _band(g2, V_BAND2)
-        for (s, ang), vl in variants:
-            s1 = max(_match(band1, t1) for t1, _ in vl)
-            if s1 < 0.30:
+        af = native_f if k == 0 else np.ascontiguousarray(np.rot90(native_f, k))
+        ah, aw = af.shape
+        ac = cv2.resize(af, (V_SCAN_W_COARSE, max(1, int(ah / scale))), interpolation=cv2.INTER_AREA)
+        bc = [_band(ac, V_BAND1), _band(ac, V_BAND2)]
+        bf = [_band(af, V_BAND1), _band(af, V_BAND2)]
+        # этап 1: грубое положение зон
+        locs, coarse = [], 1.0
+        ok_c = True
+        for zi in (0, 1):
+            bmx, bloc = 0.0, None
+            for tf, tc in temps:
+                mx, lc = _match(bc[zi], tc[1])
+                if mx > bmx:
+                    bmx, bloc = mx, lc
+            if bloc is None or bmx < 0.20:
+                ok_c = False
+                break
+            locs.append((bmx, bloc))
+            coarse = min(coarse, bmx)
+        if not ok_c:
+            continue
+        # этап 2: точная оценка в окне ±V_WIN px
+        for (s, ang) in V_PARAMS:
+            fscores = []
+            ok_p = True
+            for zi, (mx, (lx, ly)) in enumerate(locs):
+                tf = _tpl_transform(temps[0][zi][0], s, ang)
+                for t_fine, _ in temps:
+                    tf = _tpl_transform(t_fine[zi], s, ang)
+                    cx, cy = int(lx * scale), int(ly * scale)
+                    x0, y0 = max(cx - V_WIN, 0), max(cy - V_WIN, 0)
+                    x1 = min(cx + tf.shape[1] + V_WIN, bf[zi].shape[1])
+                    y1 = min(cy + tf.shape[0] + V_WIN, bf[zi].shape[0])
+                    win = bf[zi][y0:y1, x0:x1]
+                    mxf, _ = _match(win, tf)
+                    fscores.append(mxf)
+                    break
+            if not ok_p or not fscores:
                 continue
-            s2 = max(_match(band2, t2) for _, t2 in vl)
+            s1, s2 = fscores[0], fscores[-1]
             sc = min(s1, s2)
             if sc > best[0]:
                 best = (sc, [s1, s2], k, ang, s)
@@ -1564,7 +1593,7 @@ class App(tk.Tk):
             messagebox.showwarning("Проверьте поля", str(e))
             return
         mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
-        vtxt = "\nСверка: включена (эталоны строятся в памяти при запуске)." if verify else "\nСверка: выключена."
+        vtxt = "\nСверка: включена (грубый поиск + точная оценка на ~171 dpi)." if verify else "\nСверка: выключена."
         if not messagebox.askyesno(
                 "Переименование",
                 f"Порядок файлов: по дате создания, {mode}.{vtxt}\n"
@@ -1628,7 +1657,7 @@ class App(tk.Tk):
         for old, row, note in flagged:
             self.say(f"⚠ требует проверки: {old} (ожидалась строка {row}; {note})")
         if first_tb:
-            self.say("Диагностика: полный текст первой ошибки сверки (скопируйте журналом при необходимости):")
+            self.say("Диагностика: полный текст первой ошибки сверки:")
             self.say(first_tb)
         self._refresh_scan_info()
         msg = f"Переименовано файлов: {len(done_names)}."
