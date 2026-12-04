@@ -5,8 +5,8 @@
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип вшивается в exe через --add-data "logo.png;.".
 Переименование отсканированных этикеток + сверка без OCR и без файлов на диске:
-грубая локализация зон (топ-6 пиков корреляции с NMS) + точная оценка на ~171 dpi
-в окне ±14 px вокруг каждого пика; перекос ±2°, масштаб 0.94–1.06, ранний стоп.
+грубая локализация зон (топ-6 пиков с NMS) + точная оценка корреляцией на ~171 dpi.
+Перед боевым прогоном — самотест конвейера на синтетическом "скане".
 Скан = этикетка, повёрнутая на 90° против часовой: восстановление k=3 первым.
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
@@ -49,13 +49,13 @@ V_SCAN_W_FINE = 2000                           # ширина точного э�
 V_DPI_FINE = V_SCAN_W_FINE / (297.0 / 25.4)
 V_BAND1 = (0.03, 0.51, 0.24, 0.32)             # только строка "Код KKS: ..."
 V_BAND2 = (0.03, 0.51, 0.72, 0.88)             # таблица 1: шапка + первая строка данных
-V_T_ACCEPT = 0.55                              # порог "совпало" (минимум по двум зонам)
+V_T_ACCEPT = 0.60                              # порог "совпало" (минимум по двум зонам)
 V_WIN = 14                                     # окно точного поиска вокруг пика, px
-V_PEAKS = 6                                    # сколько кандидатов-пиков брать на грубом этапе
-V_NMS = 20                                     # минимальное расстояние между пиками, px (грубый масштаб)
+V_PEAKS = 6                                    # кандидатов-пиков на грубом этапе
+V_NMS = 20                                     # мин. расстояние между пиками, px (грубый масштаб)
 # кандидаты трансформации эталона: (масштаб, перекос в градусах); обычный случай первый
 V_PARAMS = [(1.0, 0.0), (1.0, 1.0), (1.0, -1.0), (0.98, 0.0), (1.02, 0.0),
-            (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0), (0.94, 0.0), (1.06, 0.0)]
+            (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0)]
 # скан = этикетка, повёрнутая на 90° ПРОТИВ часовой; восстановление — k=3 (по часовой) первым
 V_ROT_PORT = (3, 1)
 V_ROT_LAND = (0, 2)
@@ -1121,12 +1121,13 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
     c.save()
 # =============================================================================
 #  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
-#  Грубый этап (1000 px): карта корреляции -> топ-V_PEAKS пиков с NMS.
-#  Точный этап (2000 px, ~171 dpi): окно ±V_WIN px вокруг каждого пика,
-#  трансформации (масштаб 0.94–1.06, перекос ±2°), ранний стоп по порогу.
-#  Ранее брался только глобальный максимум грубого этапа, который садился на
-#  соседнюю строку текста, и точное окно промахивалось — отсюда оценки ~0.2
-#  на правильных сканах.
+#  Грубый этап (1000 px): топ-V_PEAKS пиков корреляции с NMS.
+#  Точный этап (2000 px, ~171 dpi): окно ±V_WIN px вокруг пика, трансформации
+#  (масштаб 0.94–1.06, перекос ±2°), ранний стоп по порогу.
+#  КЛЮЧЕВАЯ НОРМАЛИЗАЦИЯ: после поворота массив ОБЯЗАТЕЛЬНО приводится
+#  к ширине V_SCAN_W_FINE px, иначе масштаб полос не совпадает с эталонами
+#  (именно этот пропуск давал оценки ~0.25 на правильных сканах).
+#  Самотест: синтетический "скан" из первой записи проверяет конвейер до боевого прогона.
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1240,7 +1241,6 @@ def _match(band, tpl):
 
 
 def _peaks(resp, n, nms):
-    """Топ-n локальных максимумов карты корреляции с подавлением соседей."""
     import numpy as np
     if resp is None or resp.size == 0:
         return []
@@ -1264,20 +1264,24 @@ def _peaks(resp, n, nms):
     return picked
 
 
-def verify_scan(path, rec, man):
-    """Возврат (ok, score, [s_kks, s_tail], поворот, перекос, масштаб). Ничего на диск не пишется."""
+def verify_array(native_f, rec, man):
+    """Ядро сверки по массиву произвольного масштаба/ориентации.
+    Возврат (ok, score, [s_kks, s_tail], поворот_k, перекос, масштаб)."""
     import cv2
     import numpy as np
-    native_f = _load_gray_native(path, V_SCAN_W_FINE)
     temps = build_templates(rec, man)
     h, w = native_f.shape
     rots = V_ROT_LAND if w >= h else V_ROT_PORT
     scale_fc = V_SCAN_W_FINE / float(V_SCAN_W_COARSE)
     best = (0.0, [0.0, 0.0], rots[0], 0.0, 1.0)
     for k in rots:
-        af = native_f if k == 0 else np.ascontiguousarray(np.rot90(native_f, k))
-        ah, aw = af.shape
-        ac = cv2.resize(af, (V_SCAN_W_COARSE, max(1, int(ah / scale_fc))), interpolation=cv2.INTER_AREA)
+        a0 = native_f if k == 0 else np.ascontiguousarray(np.rot90(native_f, k))
+        ah, aw = a0.shape
+        # НОРМАЛИЗАЦИЯ МАСШТАБА: длинная сторона этикетки = V_SCAN_W_FINE px
+        af = cv2.resize(a0, (V_SCAN_W_FINE, max(1, int(ah * V_SCAN_W_FINE / aw))),
+                        interpolation=cv2.INTER_AREA)
+        ac = cv2.resize(af, (V_SCAN_W_COARSE, max(1, int(af.shape[0] / scale_fc))),
+                        interpolation=cv2.INTER_AREA)
         zones = []
         ok_c = True
         for zi, ratios in enumerate((V_BAND1, V_BAND2)):
@@ -1325,6 +1329,37 @@ def verify_scan(path, rec, man):
             if sc >= V_T_ACCEPT:
                 return True, sc, pair, k, ang, s
     return best[0] >= V_T_ACCEPT, best[0], best[1], best[2], best[3], best[4]
+
+
+def verify_scan(path, rec, man):
+    native_f = _load_gray_native(path, V_SCAN_W_FINE)
+    return verify_array(native_f, rec, man)
+
+
+def selftest_verify(rec, man):
+    """Самотест конвейера: рендер этикетки -> имитация скана (поворот 90° против ч.,
+    перекос 0.8°, масштаб 1.03, шум) -> verify_array. Ловит ошибки геометрии/масштаба
+    до работы с реальными файлами."""
+    import cv2
+    import numpy as np
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=landscape(A4))
+    fs = choose_label_fs(rec, man, "ru", 1)
+    render_label(c, rec, man, "ru", 1, fs=fs, dry=False)
+    c.save()
+    import fitz
+    doc = fitz.open("pdf", buf.getvalue())
+    z = 2400.0 / doc[0].rect.width
+    pix = doc[0].get_pixmap(matrix=fitz.Matrix(z, z), colorspace=fitz.csGRAY)
+    arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
+    doc.close()
+    s = np.ascontiguousarray(np.rot90(arr, 1))          # типовой скан: портрет, +90° против ч.
+    h, w = s.shape
+    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), 0.8, 1.03)
+    s = cv2.warpAffine(s, m, (w, h), borderValue=255)
+    rng = np.random.default_rng(7)
+    s = np.clip(s.astype(np.int16) + rng.normal(0, 6, s.shape), 0, 255).astype(np.uint8)
+    return verify_array(s, rec, man)
 
 
 # =============================================================================
@@ -1624,7 +1659,7 @@ class App(tk.Tk):
             messagebox.showwarning("Проверьте поля", str(e))
             return
         mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
-        vtxt = "\nСверка: включена (грубые пики + точная оценка на ~171 dpi)." if verify else "\nСверка: выключена."
+        vtxt = "\nСверка: включена (самотест конвейера + грубые пики + точная оценка)." if verify else "\nСверка: выключена."
         if not messagebox.askyesno(
                 "Переименование",
                 f"Порядок файлов: по дате создания, {mode}.{vtxt}\n"
@@ -1636,6 +1671,15 @@ class App(tk.Tk):
         def work():
             plan, flagged, first_tb = [], [], [None]
             try:
+                if verify:
+                    st = selftest_verify(ordered[0], man)
+                    self.after(0, lambda s=st: self.say(
+                        f"Самотест конвейера: оценки KKS {s[2][0]:.2f} / обозн. {s[2][1]:.2f}, "
+                        f"поворот {s[3]*90}°, перекос {s[4]:g}°, масштаб {s[5]:.2f} — "
+                        + ("конвейер исправен" if s[0] else "КОНВЕЙЕР НЕИСПРАВЕН")))
+                    if not st[0]:
+                        self.after(0, lambda: self._selftest_fail(st))
+                        return
                 for i, (p, rec) in enumerate(zip(files, ordered)):
                     ok, note = True, ""
                     if verify:
@@ -1676,6 +1720,15 @@ class App(tk.Tk):
                 self.after(0, lambda: self._fail(str(e), tb))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _selftest_fail(self, st):
+        self.btn_rename.state(["!disabled"])
+        self.pb.configure(value=0)
+        msg = ("Самотест конвейера сверки провален (оценки "
+               f"{st[2][0]:.2f}/{st[2][1]:.2f}). Переименование прервано, файлы не тронуты. "
+               "Скопируйте журнал и пришлите его для диагностики.")
+        self.say("⚠ " + msg)
+        messagebox.showerror("Самотест сверки", msg)
 
     def _rename_done(self, done_names, flagged, first_tb=None):
         self.btn_rename.state(["!disabled"])
