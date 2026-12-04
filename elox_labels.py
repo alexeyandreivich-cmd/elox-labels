@@ -6,7 +6,8 @@
 Логотип вшивается в exe через --add-data "logo.png;.".
 Переименование отсканированных этикеток + сверка без OCR и без файлов на диске:
 грубое позиционирование зон, точная корреляция (~171 dpi) как гейт поиска и
-ПОСИМВОЛЬНЫЙ IoU-контроль как различающее решение (ловит перестановку сканов).
+ПОСИМВОЛЬНЫЙ контроль с локальным допоиском ±V_CHAR_MARGIN px (подчёркивание и
+линии удаляются перед сегментацией). Самотест конвейера на синтетическом скане.
 Скан = этикетка, повёрнутая на 90° против часовой: восстановление k=3 первым.
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
@@ -47,10 +48,12 @@ FLAG = "_ПРОВЕРИТЬ"
 V_SCAN_W_COARSE = 1000                         # ширина грубого этапа, px
 V_SCAN_W_FINE = 2000                           # ширина точного этапа, px (~171 dpi)
 V_DPI_FINE = V_SCAN_W_FINE / (297.0 / 25.4)
-V_BAND1 = (0.03, 0.51, 0.24, 0.32)             # полоса поиска KKS (доли страницы)
-V_BAND2 = (0.03, 0.51, 0.72, 0.88)             # полоса поиска таблицы 1
+V_BAND1 = (0.03, 0.51, 0.24, 0.32)             # только строка "Код KKS: ..."
+V_BAND2 = (0.03, 0.51, 0.72, 0.88)             # таблица 1: шапка + первая строка данных
 V_T_HOL = 0.45                                 # гейт: строка найдена (целостная корреляция)
-V_CHAR_IOU = 0.40                              # порог "символ совпал" (IoU чернил)
+V_T_ACCEPT = 0.60                              # порог принятия по целостной оценке
+V_CHAR_T = 0.45                                # порог "символ совпал" (NCC по бинарным)
+V_CHAR_MARGIN = 5                              # локальный допоиск символа, px
 V_CHAR_MISS = 0                                # допустимое число несовпавших символов в зоне
 V_WIN = 14                                     # окно точного поиска вокруг пика, px
 V_PEAKS = 6                                    # кандидатов-пиков на грубом этапе
@@ -1125,12 +1128,11 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
 #  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
 #  1) Грубо (1000 px): топ-V_PEAKS пиков корреляции с NMS — положение зон.
 #  2) Точно (2000 px, ~171 dpi): окно ±V_WIN px, трансформации (масштаб 0.94–1.06,
-#     перекос ±2°); целостная NCC — только гейт поиска V_T_HOL.
-#  3) Решающий шаг: ПОСИМВОЛЬНЫЙ контроль. Эталон сегментируется на боксы символов
-#     (подчёркивание удаляется), те же боксы вырезаются из выровненной области скана,
-#     по каждому символу считается IoU чернил. Несовпавший символ (IoU < V_CHAR_IOU)
-#     сверх допуска V_CHAR_MISS => флаг _ПРОВЕРИТЬ. Именно этот шаг различает
-#     разные записи: целостная NCC их не различала (одинаковый шрифт и макет).
+#     перекос ±2°); целостная NCC — гейт поиска V_T_HOL.
+#  3) Посимвольный контроль: эталон сегментируется на боксы символов ПОСЛЕ удаления
+#     подчёркивания/линий; каждый символ ищется в скане локально (окно ±V_CHAR_MARGIN)
+#     корреляцией по бинарным изображениям — это поглощает остаточный дрейф
+#     масштаба/перекоса и различает разные записи (разные символы => низкая NCC).
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1279,16 +1281,23 @@ def _bin_tpl(arr):
 
 
 def _kill_rows(bin_img, frac):
-    """Убирает строки с почти сплошными чернилами (подчёркивание, линии)."""
-    import numpy as np
+    """Обнуляет строки с почти сплошными чернилами (подчёркивание, линии таблиц)."""
     rowf = (bin_img > 0).mean(axis=1)
     out = bin_img.copy()
     out[rowf > frac] = 0
     return out
 
 
+def _kill_cols(bin_img, frac):
+    """Обнуляет столбцы с почти сплошными чернилами (вертикальные линии)."""
+    colf = (bin_img > 0).mean(axis=0)
+    out = bin_img.copy()
+    out[:, colf > frac] = 0
+    return out
+
+
 def _char_boxes(bin_img, min_w=2):
-    """Боксы символов по столбцовому профилю чернил."""
+    """Боксы символов по столбцовому профилю чернил (линии уже удалены)."""
     import numpy as np
     prof = (bin_img > 0).sum(axis=0)
     boxes, x, w = [], 0, len(prof)
@@ -1307,33 +1316,32 @@ def _char_boxes(bin_img, min_w=2):
     return boxes
 
 
-def _iou_patch(a, b):
-    import numpy as np
-    h = min(a.shape[0], b.shape[0])
-    w = min(a.shape[1], b.shape[1])
-    if h <= 0 or w <= 0:
+def _char_score(band_bin, t_ch, cx, cy, margin):
+    """Локальный допоиск символа: лучшая NCC в окне ±margin вокруг ожидаемой позиции."""
+    import cv2
+    h, w = t_ch.shape
+    y0, x0 = max(cy - margin, 0), max(cx - margin, 0)
+    y1 = min(cy + h + margin, band_bin.shape[0])
+    x1 = min(cx + w + margin, band_bin.shape[1])
+    win = band_bin[y0:y1, x0:x1]
+    if win.shape[0] <= h or win.shape[1] <= w:
         return 0.0
-    af = a[:h, :w] > 0
-    bf = b[:h, :w] > 0
-    inter = int(np.logical_and(af, bf).sum())
-    union = int(np.logical_or(af, bf).sum())
-    return inter / union if union else 0.0
+    win = _kill_cols(_kill_rows(win, 0.7), 0.8)
+    r = cv2.matchTemplate(win, t_ch, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, _ = cv2.minMaxLoc(r)
+    return float(mx)
 
 
 def _char_mismatch(band_bin, tpl_bin, loc):
-    """Сколько символов эталона не нашли подтверждения в скане (IoU < порога)."""
+    """Сколько символов эталона не нашли подтверждения в скане (NCC < V_CHAR_T).
+    tpl_bin должен быть уже очищен от подчёркивания/линий."""
     lx, ly = loc
     mism = tested = 0
     for (bx0, bx1, by0, by1) in _char_boxes(tpl_bin):
-        t_ch = _kill_rows(tpl_bin[by0:by1, bx0:bx1], 0.7)
-        sy0, sx0 = ly + by0, lx + bx0
-        s_ch = band_bin[sy0:sy0 + t_ch.shape[0], sx0:sx0 + t_ch.shape[1]]
+        t_ch = tpl_bin[by0:by1, bx0:bx1]
         tested += 1
-        if s_ch.size == 0:
-            mism += 1
-            continue
-        s_ch = _kill_rows(s_ch, 0.7)
-        if _iou_patch(s_ch, t_ch) < V_CHAR_IOU:
+        sc = _char_score(band_bin, t_ch, lx + bx0, ly + by0, V_CHAR_MARGIN)
+        if sc < V_CHAR_T:
             mism += 1
     return mism, tested
 
@@ -1404,21 +1412,16 @@ def verify_array(native_f, rec, man):
             mm = []
             for zi, (bf, (m, loc, tf)) in enumerate(zinfo):
                 band_bin = _bin_otsu(bf)
-                tpl_bin = _bin_tpl(tf)
+                tpl_bin = _kill_rows(_bin_tpl(tf), 0.75)   # убираем подчёркивание/линии
                 mm.append(_char_mismatch(band_bin, tpl_bin, loc))
             res = (hol, [zinfo[0][1][0], zinfo[1][1][0]], k, ang, s, mm)
             if mm[0][0] <= V_CHAR_MISS and mm[1][0] <= V_CHAR_MISS:
                 return True, res[0], res[1], res[2], res[3], res[4], res[5]
             if best is None or hol > best[0]:
                 best = res
-        if best is not None and best[2] == k and cands and cands[0][0] >= V_T_ACCEPT_STRONG:
-            break
     if best is None:
         return False, 0.0, [0.0, 0.0], rots[0], 0.0, 1.0, [(0, 0), (0, 0)]
     return False, best[0], best[1], best[2], best[3], best[4], best[5]
-
-
-V_T_ACCEPT_STRONG = 0.90   # если целостная оценка очень высока, второй поворот не перебираем
 
 
 def verify_scan(path, rec, man):
@@ -1428,7 +1431,8 @@ def verify_scan(path, rec, man):
 
 def selftest_verify(rec, man):
     """Самотест: рендер этикетки -> имитация скана (поворот 90° против ч., перекос 0.8°,
-    масштаб 1.03, шум) -> verify_array. Ловит ошибки геометрии/масштаба до боевых файлов."""
+    масштаб 1.03, шум) -> verify_array. Ловит ошибки геометрии/масштаба/сегментации
+    до работы с реальными файлами."""
     import cv2
     import numpy as np
     buf = io.BytesIO()
@@ -1748,7 +1752,7 @@ class App(tk.Tk):
             messagebox.showwarning("Проверьте поля", str(e))
             return
         mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
-        vtxt = "\nСверка: включена (поиск зон + посимвольный контроль)." if verify else "\nСверка: выключена."
+        vtxt = "\nСверка: включена (самотест + поиск зон + посимвольный контроль)." if verify else "\nСверка: выключена."
         if not messagebox.askyesno(
                 "Переименование",
                 f"Порядок файлов: по дате создания, {mode}.{vtxt}\n"
@@ -1773,7 +1777,7 @@ class App(tk.Tk):
                     ok, note = True, ""
                     if verify:
                         try:
-                            ok, hol, pair, k, ang, sc, mm = verify_scan(p, rec, man)
+                            ok, s, pair, k, ang, sc, mm = verify_scan(p, rec, man)
                             note = (f"оценки {pair[0]:.2f}/{pair[1]:.2f}, "
                                     f"несовп. симв. {mm[0][0]}/{mm[0][1]} и {mm[1][0]}/{mm[1][1]}, "
                                     f"поворот {k*90}°, перекос {ang:g}°, масштаб {sc:.2f}")
