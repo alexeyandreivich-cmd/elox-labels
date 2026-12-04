@@ -5,8 +5,8 @@
 ПСИ (портретный, таблица испытаний, шрифт Times как в образцах P1ru/P1en).
 Логотип вшивается в exe через --add-data "logo.png;.".
 Переименование отсканированных этикеток + сверка без OCR и без файлов на диске:
-грубая локализация зон на низком разрешении + точная оценка корреляцией на ~171 dpi
-в окне ±12 px (формы символов разрешены, подмена сканов обнаруживается).
+грубая локализация зон (топ-6 пиков корреляции с NMS) + точная оценка на ~171 dpi
+в окне ±14 px вокруг каждого пика; перекос ±2°, масштаб 0.94–1.06, ранний стоп.
 Скан = этикетка, повёрнутая на 90° против часовой: восстановление k=3 первым.
 Сборка: pyinstaller --onefile --noconsole --add-data "logo.png;." --name EloxLabels elox_labels.py
 """
@@ -44,16 +44,18 @@ SCAN_SKIP = {"desktop.ini", "thumbs.db", ".ds_store"}
 FLAG = "_ПРОВЕРИТЬ"
 
 # --- параметры сверки сканов (без OCR, без файлов на диске) ---
-V_SCAN_W_COARSE = 600                          # ширина для грубого поиска положения
-V_SCAN_W_FINE = 2000                           # ширина для точной оценки
-V_DPI_FINE = V_SCAN_W_FINE / (297.0 / 25.4)    # ≈171 dpi: формы символов разрешены
-V_BAND1 = (0.03, 0.51, 0.22, 0.40)             # полоса поиска KKS (доли страницы)
-V_BAND2 = (0.03, 0.51, 0.68, 0.88)             # полоса поиска таблицы 1
-V_T_ACCEPT = 0.60                              # порог "совпало" (минимум по двум зонам)
-V_WIN = 12                                     # окно точного поиска, px вокруг грубой позиции
+V_SCAN_W_COARSE = 1000                         # ширина грубого этапа, px
+V_SCAN_W_FINE = 2000                           # ширина точного этапа, px (~171 dpi)
+V_DPI_FINE = V_SCAN_W_FINE / (297.0 / 25.4)
+V_BAND1 = (0.03, 0.51, 0.24, 0.32)             # только строка "Код KKS: ..."
+V_BAND2 = (0.03, 0.51, 0.72, 0.88)             # таблица 1: шапка + первая строка данных
+V_T_ACCEPT = 0.55                              # порог "совпало" (минимум по двум зонам)
+V_WIN = 14                                     # окно точного поиска вокруг пика, px
+V_PEAKS = 6                                    # сколько кандидатов-пиков брать на грубом этапе
+V_NMS = 20                                     # минимальное расстояние между пиками, px (грубый масштаб)
 # кандидаты трансформации эталона: (масштаб, перекос в градусах); обычный случай первый
 V_PARAMS = [(1.0, 0.0), (1.0, 1.0), (1.0, -1.0), (0.98, 0.0), (1.02, 0.0),
-            (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0)]
+            (1.0, 2.0), (1.0, -2.0), (0.96, 0.0), (1.04, 0.0), (0.94, 0.0), (1.06, 0.0)]
 # скан = этикетка, повёрнутая на 90° ПРОТИВ часовой; восстановление — k=3 (по часовой) первым
 V_ROT_PORT = (3, 1)
 V_ROT_LAND = (0, 2)
@@ -1119,11 +1121,12 @@ def make_psi_pdf(path, pages, man, lang, progress=None):
     c.save()
 # =============================================================================
 #  СВЕРКА СКАНОВ: без OCR, без файлов на диске.
-#  Этап 1 (грубый): ширина 600 px — только НАХОДИМ положение зон (дёшево).
-#  Этап 2 (точный): ширина 2000 px (~171 dpi), окно ±V_WIN px вокруг позиции —
-#  корреляция по разрешённым формам символов: свой текст ≈0.75–0.95, чужой ≈0.2–0.5.
-#  Именно низкое разрешение прежней версии сжимало все оценки в диапазон 0.5–0.7
-#  и не давало видеть подмену сканов.
+#  Грубый этап (1000 px): карта корреляции -> топ-V_PEAKS пиков с NMS.
+#  Точный этап (2000 px, ~171 dpi): окно ±V_WIN px вокруг каждого пика,
+#  трансформации (масштаб 0.94–1.06, перекос ±2°), ранний стоп по порогу.
+#  Ранее брался только глобальный максимум грубого этапа, который садился на
+#  соседнюю строку текста, и точное окно промахивалось — отсюда оценки ~0.2
+#  на правильных сканах.
 # =============================================================================
 def _imread_gray(path):
     import cv2
@@ -1168,7 +1171,7 @@ def _crop_content(arr, pad=2):
 
 
 def _render_tight(text, fs, align):
-    """Плотный эталон строки на точном разрешении V_DPI_FINE, обрезанный по контенту."""
+    """Плотный эталон строки на точном разрешении, обрезанный по контенту."""
     import fitz
     import numpy as np
     st = ParagraphStyle("t", fontName=FONT, fontSize=fs, leading=fs * 1.25, alignment=align)
@@ -1187,7 +1190,7 @@ def _render_tight(text, fs, align):
 
 
 def build_templates(rec, man):
-    """Для кеглей RU/EN: (точный эталон, грубый эталон) по обеим зонам."""
+    """Для кеглей RU/EN: (t1_fine, t1_coarse, t2_fine, t2_coarse)."""
     import cv2
     temps, seen = [], set()
     k = V_SCAN_W_COARSE / float(V_SCAN_W_FINE)
@@ -1199,8 +1202,8 @@ def build_templates(rec, man):
         t1 = _render_tight(f'<u>{NB*4}{esc(rec["kks"])}{NB*4}</u>', fs, TA_CENTER)
         t2 = _render_tight(esc(rec["tail"]), fs, TA_LEFT)
         temps.append((
-            (t1, cv2.resize(t1, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)),
-            (t2, cv2.resize(t2, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)),
+            t1, cv2.resize(t1, None, fx=k, fy=k, interpolation=cv2.INTER_AREA),
+            t2, cv2.resize(t2, None, fx=k, fy=k, interpolation=cv2.INTER_AREA),
         ))
     return temps
 
@@ -1228,13 +1231,37 @@ def _band(arr, pad):
 
 
 def _match(band, tpl):
-    """(оценка, позиция) или (0.0, None), если эталон не вмещается в полосу."""
     import cv2
     if tpl.shape[0] >= band.shape[0] or tpl.shape[1] >= band.shape[1]:
         return 0.0, None
     r = cv2.matchTemplate(band, tpl, cv2.TM_CCOEFF_NORMED)
     _, mx, _, loc = cv2.minMaxLoc(r)
     return float(mx), loc
+
+
+def _peaks(resp, n, nms):
+    """Топ-n локальных максимумов карты корреляции с подавлением соседей."""
+    import numpy as np
+    if resp is None or resp.size == 0:
+        return []
+    flat = resp.reshape(-1)
+    cols = resp.shape[1]
+    order = np.argsort(flat)[::-1][: n * 10]
+    picked = []
+    nms2 = nms * nms
+    for idx in order:
+        i = int(idx)
+        y, x = divmod(i, cols)
+        good = True
+        for px, py in picked:
+            if (x - px) ** 2 + (y - py) ** 2 <= nms2:
+                good = False
+                break
+        if good:
+            picked.append((x, y))
+            if len(picked) >= n:
+                break
+    return picked
 
 
 def verify_scan(path, rec, man):
@@ -1245,54 +1272,58 @@ def verify_scan(path, rec, man):
     temps = build_templates(rec, man)
     h, w = native_f.shape
     rots = V_ROT_LAND if w >= h else V_ROT_PORT
-    scale = V_SCAN_W_FINE / float(V_SCAN_W_COARSE)
+    scale_fc = V_SCAN_W_FINE / float(V_SCAN_W_COARSE)
     best = (0.0, [0.0, 0.0], rots[0], 0.0, 1.0)
     for k in rots:
         af = native_f if k == 0 else np.ascontiguousarray(np.rot90(native_f, k))
         ah, aw = af.shape
-        ac = cv2.resize(af, (V_SCAN_W_COARSE, max(1, int(ah / scale))), interpolation=cv2.INTER_AREA)
-        bc = [_band(ac, V_BAND1), _band(ac, V_BAND2)]
-        bf = [_band(af, V_BAND1), _band(af, V_BAND2)]
-        # этап 1: грубое положение зон
-        locs, coarse = [], 1.0
+        ac = cv2.resize(af, (V_SCAN_W_COARSE, max(1, int(ah / scale_fc))), interpolation=cv2.INTER_AREA)
+        zones = []
         ok_c = True
-        for zi in (0, 1):
-            bmx, bloc = 0.0, None
-            for tf, tc in temps:
-                mx, lc = _match(bc[zi], tc[1])
-                if mx > bmx:
-                    bmx, bloc = mx, lc
-            if bloc is None or bmx < 0.20:
+        for zi, ratios in enumerate((V_BAND1, V_BAND2)):
+            bc = _band(ac, ratios)
+            bf = _band(af, ratios)
+            acc = None
+            for t in temps:
+                tc = t[1] if zi == 0 else t[3]
+                if tc.shape[0] >= bc.shape[0] or tc.shape[1] >= bc.shape[1]:
+                    continue
+                r = cv2.matchTemplate(bc, tc, cv2.TM_CCOEFF_NORMED)
+                acc = r if acc is None else np.maximum(acc, r)
+            peaks = _peaks(acc, V_PEAKS, V_NMS)
+            if not peaks:
                 ok_c = False
                 break
-            locs.append((bmx, bloc))
-            coarse = min(coarse, bmx)
+            zones.append((bf, peaks))
         if not ok_c:
             continue
-        # этап 2: точная оценка в окне ±V_WIN px
         for (s, ang) in V_PARAMS:
-            fscores = []
+            pair = []
             ok_p = True
-            for zi, (mx, (lx, ly)) in enumerate(locs):
-                tf = _tpl_transform(temps[0][zi][0], s, ang)
-                for t_fine, _ in temps:
-                    tf = _tpl_transform(t_fine[zi], s, ang)
-                    cx, cy = int(lx * scale), int(ly * scale)
-                    x0, y0 = max(cx - V_WIN, 0), max(cy - V_WIN, 0)
-                    x1 = min(cx + tf.shape[1] + V_WIN, bf[zi].shape[1])
-                    y1 = min(cy + tf.shape[0] + V_WIN, bf[zi].shape[0])
-                    win = bf[zi][y0:y1, x0:x1]
-                    mxf, _ = _match(win, tf)
-                    fscores.append(mxf)
+            for zi, (bf, peaks) in enumerate(zones):
+                sc_best = 0.0
+                for (px, py) in peaks:
+                    cx, cy = int(px * scale_fc), int(py * scale_fc)
+                    for t in temps:
+                        tf = _tpl_transform(t[0] if zi == 0 else t[2], s, ang)
+                        x0, y0 = max(cx - V_WIN, 0), max(cy - V_WIN, 0)
+                        x1 = min(cx + tf.shape[1] + V_WIN, bf.shape[1])
+                        y1 = min(cy + tf.shape[0] + V_WIN, bf.shape[0])
+                        win = bf[y0:y1, x0:x1]
+                        m, _ = _match(win, tf)
+                        if m > sc_best:
+                            sc_best = m
+                pair.append(sc_best)
+                if sc_best < 0.15:
+                    ok_p = False
                     break
-            if not ok_p or not fscores:
+            if not ok_p:
                 continue
-            s1, s2 = fscores[0], fscores[-1]
-            sc = min(s1, s2)
+            sc = min(pair)
             if sc > best[0]:
-                best = (sc, [s1, s2], k, ang, s)
+                best = (sc, pair, k, ang, s)
             if sc >= V_T_ACCEPT:
-                return True, sc, [s1, s2], k, ang, s
+                return True, sc, pair, k, ang, s
     return best[0] >= V_T_ACCEPT, best[0], best[1], best[2], best[3], best[4]
 
 
@@ -1593,7 +1624,7 @@ class App(tk.Tk):
             messagebox.showwarning("Проверьте поля", str(e))
             return
         mode = "с сортировкой по коду" if self.sort_by_code.get() else "без сортировки (порядок строк .xls)"
-        vtxt = "\nСверка: включена (грубый поиск + точная оценка на ~171 dpi)." if verify else "\nСверка: выключена."
+        vtxt = "\nСверка: включена (грубые пики + точная оценка на ~171 dpi)." if verify else "\nСверка: выключена."
         if not messagebox.askyesno(
                 "Переименование",
                 f"Порядок файлов: по дате создания, {mode}.{vtxt}\n"
